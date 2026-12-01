@@ -1,0 +1,341 @@
+// unisip - headless pjmedia video device factory (see null_vid_dev.hpp).
+#include "unisip/media/null_vid_dev.hpp"
+
+#include <pj/assert.h>
+#include <pj/log.h>
+#include <pj/os.h>
+#include <pj/pool.h>
+#include <pjmedia-videodev/videodev.h>
+#include <pjmedia-videodev/errno.h>
+#include <pjmedia/errno.h>
+
+#include <cstring>
+
+namespace unisip {
+
+const char* const kNullVidDriverName = "UnisipNullDev";
+const char* const kNullVidCamName = "unisip-cam";
+const char* const kNullVidSinkName = "unisip-sink";
+
+#define THIS_FILE "null_vid_dev.cpp"
+
+namespace {
+
+// Local (factory-relative) device indices. Index 0 must be the capture device
+// so pjsua's "default capture device" resolves to ours.
+enum {
+    DEV_CAM = 0,
+    DEV_SINK = 1,
+    DEV_COUNT = 2
+};
+
+struct NullFactory {
+    pjmedia_vid_dev_factory base;
+    pj_pool_t* pool;
+    pj_pool_factory* pf;
+    NullVidDevHost* host;
+};
+
+struct NullStream {
+    pjmedia_vid_dev_stream base;
+    pjmedia_vid_dev_param param;
+    pj_pool_t* pool;
+    NullVidDevHost* host;
+    pjmedia_vid_dev_cb cb;
+    void* user_data;
+
+    // Exact number of bytes the video conference bridge expects per frame.
+    // Any other size makes vid_conf drop the frame (architecture.md §4.2).
+    pj_size_t frame_size;
+};
+
+pj_size_t i420_size(const pjmedia_format* fmt) {
+    const pjmedia_video_format_detail* vfd =
+        pjmedia_format_get_video_format_detail(fmt, PJ_TRUE);
+    return static_cast<pj_size_t>(vfd->size.w) * vfd->size.h * 3 / 2;
+}
+
+// ---- factory ops ----------------------------------------------------------
+
+pj_status_t factory_init(pjmedia_vid_dev_factory* f) {
+    reinterpret_cast<NullFactory*>(f)->host = &NullVidDevHost::instance();
+    return PJ_SUCCESS;
+}
+
+pj_status_t factory_destroy(pjmedia_vid_dev_factory* f) {
+    NullFactory* nf = reinterpret_cast<NullFactory*>(f);
+    if (nf->pool) {
+        pj_pool_release(nf->pool);
+        nf->pool = nullptr;
+    }
+    return PJ_SUCCESS;
+}
+
+pj_status_t factory_refresh(pjmedia_vid_dev_factory* f) {
+    PJ_UNUSED_ARG(f);
+    return PJ_SUCCESS;
+}
+
+unsigned factory_get_dev_count(pjmedia_vid_dev_factory* f) {
+    PJ_UNUSED_ARG(f);
+    return DEV_COUNT;
+}
+
+pj_status_t factory_get_dev_info(pjmedia_vid_dev_factory* f, unsigned index,
+                                 pjmedia_vid_dev_info* info) {
+    NullFactory* nf = reinterpret_cast<NullFactory*>(f);
+    const VideoConfig& vc = nf->host->videoConfig();
+
+    pj_bzero(info, sizeof(*info));
+    info->id = static_cast<pjmedia_vid_dev_index>(index);
+    pj_ansi_strxcpy(info->driver, kNullVidDriverName, sizeof(info->driver));
+
+    if (index == DEV_CAM) {
+        pj_ansi_strxcpy(info->name, kNullVidCamName, sizeof(info->name));
+        info->dir = PJMEDIA_DIR_CAPTURE;
+    } else {
+        pj_ansi_strxcpy(info->name, kNullVidSinkName, sizeof(info->name));
+        info->dir = PJMEDIA_DIR_RENDER;
+    }
+
+    // Passive device: pjmedia_vid_port drives us from its own clock, so we
+    // never need a pacing thread of our own.
+    info->has_callback = PJ_FALSE;
+    info->caps = PJMEDIA_VID_DEV_CAP_FORMAT;
+
+    pjmedia_format_init_video(&info->fmt[0], PJMEDIA_FORMAT_I420, vc.width,
+                              vc.height, vc.fps_num, vc.fps_denum);
+    info->fmt_cnt = 1;
+    return PJ_SUCCESS;
+}
+
+pj_status_t factory_default_param(pj_pool_t* pool, pjmedia_vid_dev_factory* f,
+                                  unsigned index,
+                                  pjmedia_vid_dev_param* param) {
+    NullFactory* nf = reinterpret_cast<NullFactory*>(f);
+    const VideoConfig& vc = nf->host->videoConfig();
+    PJ_UNUSED_ARG(pool);
+
+    pj_bzero(param, sizeof(*param));
+    if (index == DEV_CAM) {
+        param->dir = PJMEDIA_DIR_CAPTURE;
+        param->cap_id = static_cast<pjmedia_vid_dev_index>(index);
+        param->rend_id = PJMEDIA_VID_INVALID_DEV;
+    } else {
+        param->dir = PJMEDIA_DIR_RENDER;
+        param->cap_id = PJMEDIA_VID_INVALID_DEV;
+        param->rend_id = static_cast<pjmedia_vid_dev_index>(index);
+    }
+
+    param->clock_rate = 90000;
+    param->flags = PJMEDIA_VID_DEV_CAP_FORMAT;
+    pjmedia_format_init_video(&param->fmt, PJMEDIA_FORMAT_I420, vc.width,
+                              vc.height, vc.fps_num, vc.fps_denum);
+    return PJ_SUCCESS;
+}
+
+// ---- stream ops -----------------------------------------------------------
+
+pj_status_t stream_get_param(pjmedia_vid_dev_stream* strm,
+                             pjmedia_vid_dev_param* param) {
+    *param = reinterpret_cast<NullStream*>(strm)->param;
+    return PJ_SUCCESS;
+}
+
+pj_status_t stream_get_cap(pjmedia_vid_dev_stream* strm,
+                           pjmedia_vid_dev_cap cap, void* value) {
+    NullStream* st = reinterpret_cast<NullStream*>(strm);
+    if (cap == PJMEDIA_VID_DEV_CAP_FORMAT) {
+        *static_cast<pjmedia_format*>(value) = st->param.fmt;
+        return PJ_SUCCESS;
+    }
+    return PJMEDIA_EVID_INVCAP;
+}
+
+pj_status_t stream_set_cap(pjmedia_vid_dev_stream* strm,
+                           pjmedia_vid_dev_cap cap, const void* value) {
+    NullStream* st = reinterpret_cast<NullStream*>(strm);
+    if (cap == PJMEDIA_VID_DEV_CAP_FORMAT) {
+        st->param.fmt = *static_cast<const pjmedia_format*>(value);
+        st->frame_size = i420_size(&st->param.fmt);
+        return PJ_SUCCESS;
+    }
+    return PJMEDIA_EVID_INVCAP;
+}
+
+pj_status_t stream_start(pjmedia_vid_dev_stream* strm) {
+    PJ_UNUSED_ARG(strm);
+    return PJ_SUCCESS;
+}
+
+pj_status_t stream_get_frame(pjmedia_vid_dev_stream* strm,
+                             pjmedia_frame* frame) {
+    NullStream* st = reinterpret_cast<NullStream*>(strm);
+
+    // The bridge preallocates exactly get_frm_size bytes and treats any other
+    // size as "no frame produced". Always hand out a complete frame.
+    const pj_size_t want = st->frame_size;
+    if (frame->buf == nullptr || frame->size < want) {
+        frame->size = 0;
+        frame->type = PJMEDIA_FRAME_TYPE_NONE;
+        return PJ_SUCCESS;
+    }
+
+    if (!st->host->popTxFrame(frame->buf) &&
+        !st->host->peekLastTxFrame(frame->buf, want)) {
+        // No picture has ever been queued: emit black so the encoder and the
+        // far end still see a valid, moving stream.
+        pjmedia_video_format_fill_black(&st->param.fmt, frame->buf, want);
+    }
+
+    frame->size = want;
+    frame->type = PJMEDIA_FRAME_TYPE_VIDEO;
+    return PJ_SUCCESS;
+}
+
+pj_status_t stream_put_frame(pjmedia_vid_dev_stream* strm,
+                             const pjmedia_frame* frame) {
+    NullStream* st = reinterpret_cast<NullStream*>(strm);
+
+    // Zero-size frames are keep-alives from the bridge, not pictures.
+    if (frame->size == 0) return PJ_SUCCESS;
+
+    // The decoder may learn a new size mid-call; follow it so the stream keeps
+    // flowing instead of stalling.
+    if (frame->size != st->frame_size) st->frame_size = frame->size;
+
+    st->host->pushRxFrame(frame->buf, frame->size);
+    return PJ_SUCCESS;
+}
+
+pj_status_t stream_stop(pjmedia_vid_dev_stream* strm) {
+    PJ_UNUSED_ARG(strm);
+    return PJ_SUCCESS;
+}
+
+pj_status_t stream_destroy(pjmedia_vid_dev_stream* strm) {
+    NullStream* st = reinterpret_cast<NullStream*>(strm);
+    if (st->pool) pj_pool_release(st->pool);
+    return PJ_SUCCESS;
+}
+
+pj_status_t factory_create_stream(pjmedia_vid_dev_factory* f,
+                                  pjmedia_vid_dev_param* param,
+                                  const pjmedia_vid_dev_cb* cb, void* user_data,
+                                  pjmedia_vid_dev_stream** p_strm) {
+    NullFactory* nf = reinterpret_cast<NullFactory*>(f);
+
+    pj_pool_t* pool = pj_pool_create(nf->pf, "nullvid%p", 1024, 1024, nullptr);
+    if (!pool) return PJ_ENOMEM;
+
+    NullStream* st = PJ_POOL_ZALLOC_T(pool, NullStream);
+    st->pool = pool;
+    st->host = nf->host;
+    st->param = *param;
+    if (cb) st->cb = *cb;
+    st->user_data = user_data;
+    st->frame_size = i420_size(&st->param.fmt);
+
+    static pjmedia_vid_dev_stream_op stream_op = {
+        &stream_get_param, &stream_get_cap,   &stream_set_cap, &stream_start,
+        &stream_get_frame, &stream_put_frame, &stream_stop,    &stream_destroy};
+    st->base.op = &stream_op;
+
+    *p_strm = &st->base;
+    return PJ_SUCCESS;
+}
+
+pjmedia_vid_dev_factory_op g_factory_op = {
+    &factory_init,         &factory_destroy,       &factory_get_dev_count,
+    &factory_get_dev_info, &factory_default_param, &factory_create_stream,
+    &factory_refresh};
+
+}  // namespace
+
+pjmedia_vid_dev_factory* null_vid_factory(pj_pool_factory* pf) {
+    pj_pool_t* pool = pj_pool_create(pf, "nullvidfac", 1024, 1024, nullptr);
+    if (!pool) return nullptr;
+
+    NullFactory* nf = PJ_POOL_ZALLOC_T(pool, NullFactory);
+    nf->pf = pf;
+    nf->pool = pool;
+    nf->base.op = &g_factory_op;
+    return &nf->base;
+}
+
+// ---------------------------------------------------------------------------
+// NullVidDevHost
+// ---------------------------------------------------------------------------
+
+NullVidDevHost& NullVidDevHost::instance() {
+    static NullVidDevHost host;
+    return host;
+}
+
+NullVidDevHost::NullVidDevHost()
+    : tx_frames_(0),
+      rx_frames_(0),
+      tx_starved_(0),
+      has_last_(false) {}
+
+void NullVidDevHost::configure(const VideoConfig& cfg) {
+    video_ = cfg;
+    // 4 frames of latency at most; keep it shallow on purpose.
+    tx_queue_.reset(new VideoFrameQueue(cfg.i420_bytes(), 4));
+    last_tx_.assign(cfg.i420_bytes(), 0);
+    has_last_ = false;
+}
+
+void NullVidDevHost::pushTxFrame(const void* i420, std::size_t bytes) {
+    const std::size_t want = video_.i420_bytes();
+    if (bytes < want) return;  // ignore short/garbage frames
+    if (!tx_queue_) return;
+    tx_queue_->write(i420);
+    tx_frames_.fetch_add(1);
+}
+
+bool NullVidDevHost::popTxFrame(void* dst) {
+    if (!tx_queue_) return false;
+    if (!tx_queue_->read(dst)) return false;
+
+    std::memcpy(last_tx_.data(), dst, video_.i420_bytes());
+    has_last_ = true;
+    return true;
+}
+
+bool NullVidDevHost::peekLastTxFrame(void* dst, std::size_t bytes) {
+    const std::size_t want = video_.i420_bytes();
+    if (!has_last_ || last_tx_.size() < want) return false;
+
+    std::memcpy(dst, last_tx_.data(), bytes < want ? bytes : want);
+    tx_starved_.fetch_add(1);
+    return true;
+}
+
+void NullVidDevHost::setRxCallback(VideoRxCallback cb) {
+    std::lock_guard<std::mutex> lock(rx_mutex_);
+    rx_cb_ = std::move(cb);
+}
+
+void NullVidDevHost::pushRxFrame(const void* src, std::size_t bytes) {
+    rx_frames_.fetch_add(1);
+
+    VideoRxCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(rx_mutex_);
+        cb = rx_cb_;
+    }
+    if (cb) cb(src, bytes);
+}
+
+pj_status_t NullVidDevHost::registerFactory(pj_pool_factory* pf) {
+    // pjsua's pjsua_vid_subsys_init() will call pjmedia_vid_dev_subsys_init()
+    // again later; that function is reference counted, so this early call is
+    // safe and lets the factory be registered before pjsua enumerates devices.
+    pj_status_t status = pjmedia_vid_dev_subsys_init(pf);
+    if (status != PJ_SUCCESS) return status;
+
+    return pjmedia_vid_register_factory(&null_vid_factory, nullptr);
+}
+
+}  // namespace unisip

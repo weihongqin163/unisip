@@ -1,0 +1,374 @@
+// unisip - SIP account / call driver (see sip_client.hpp).
+#include "unisip/sip/sip_client.hpp"
+
+#include <pj/log.h>
+#include <pjmedia-videodev/videodev.h>
+#include <pjsua-lib/pjsua.h>
+
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <thread>
+
+namespace unisip {
+
+namespace {
+
+void logInfo(const std::string& msg) {
+    std::cerr << "[unisip] " << msg << std::endl;
+}
+
+// pjmedia_vid_dev_lookup() needs the driver name only, but pjsua works with
+// global device indices. Resolve once at start-up.
+bool lookupVidDev(const char* name, pjmedia_vid_dev_index* id) {
+    pj_status_t status =
+        pjmedia_vid_dev_lookup(reinterpret_cast<const char*>("UnisipNullDev"),
+                               name, id);
+    if (status != PJ_SUCCESS) {
+        logInfo(std::string("video device lookup failed for ") + name);
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// CallSession
+// ---------------------------------------------------------------------------
+
+CallSession::CallSession(pj::Account& acc, const AppConfig& cfg,
+                         std::shared_ptr<AudioPort> audio_port, int call_id)
+    : pj::Call(acc, call_id),
+      cfg_(cfg),
+      audio_port_(std::move(audio_port)),
+      media_ready_(false),
+      connected_(false),
+      audio_wired_(false),
+      video_in_wired_(false),
+      video_out_wired_(false) {}
+
+void CallSession::onCallState(pj::OnCallStateParam&) {
+    pj::CallInfo ci = getInfo();
+    logInfo("call state: " + ci.stateText);
+
+    switch (ci.state) {
+        case PJSIP_INV_STATE_CONFIRMED:
+            connected_.store(true);
+            break;
+        case PJSIP_INV_STATE_DISCONNECTED:
+            connected_.store(false);
+            media_ready_.store(false);
+            break;
+        default:
+            break;
+    }
+}
+
+void CallSession::onCallMediaState(pj::OnCallMediaStateParam&) {
+    pj::CallInfo ci;
+    try {
+        ci = getInfo();
+    } catch (pj::Error& e) {
+        logInfo(std::string("getInfo failed: ") + e.info());
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(media_mutex_);
+
+    wireAudio(ci);
+    wireVideo(ci);
+
+    media_ready_.store(audio_wired_);
+}
+
+void CallSession::wireAudio(pj::CallInfo& ci) {
+    if (audio_wired_ || !audio_port_) return;
+
+    for (unsigned i = 0; i < ci.media.size(); ++i) {
+        const pj::CallMediaInfo& mi = ci.media[i];
+        if (mi.type != PJMEDIA_TYPE_AUDIO) continue;
+        if (mi.status != PJSUA_CALL_MEDIA_ACTIVE &&
+            mi.status != PJSUA_CALL_MEDIA_REMOTE_HOLD) {
+            continue;
+        }
+
+        try {
+            pj::AudioMedia aud = getAudioMedia(static_cast<int>(i));
+
+            // meeting -> us
+            aud.startTransmit(*audio_port_);
+            // us -> meeting
+            audio_port_->startTransmit(aud);
+
+            audio_wired_ = true;
+            logInfo("audio wired on media " + std::to_string(i) +
+                    " (tx/rx both directions)");
+            return;
+        } catch (pj::Error& e) {
+            logInfo(std::string("audio wiring failed: ") + e.info());
+        }
+    }
+}
+
+void CallSession::wireVideo(pj::CallInfo& ci) {
+    // RX: decoded frames from the meeting. The custom render device receives
+    // them through its put_frame(); pjsua already registered it as the render
+    // window for this call, so nothing has to be connected here.
+    //
+    // TX: the encoder pulls frames from the capture device, which is our
+    // unisip-cam device. pjsua wires cap_slot -> strm_enc_slot itself once the
+    // account's autoTransmitOutgoing / vidSetStream path runs.
+    //
+    // We only report the state here; the actual data path is the device
+    // factory. Keeping this explicit avoids fighting pjsua's own conf wiring.
+    for (unsigned i = 0; i < ci.media.size(); ++i) {
+        const pj::CallMediaInfo& mi = ci.media[i];
+        if (mi.type != PJMEDIA_TYPE_VIDEO) continue;
+        if (mi.status != PJSUA_CALL_MEDIA_ACTIVE) continue;
+
+        if ((mi.videoIncomingWindowId != PJSUA_INVALID_ID) &&
+            !video_in_wired_) {
+            video_in_wired_ = true;
+            logInfo("video RX window " +
+                    std::to_string(mi.videoIncomingWindowId) +
+                    " -> unisip-sink device");
+        }
+        if (!video_out_wired_) {
+            video_out_wired_ = true;
+            logInfo("video TX: unisip-cam device feeds encoder");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SipClient
+// ---------------------------------------------------------------------------
+
+SipClient::SipClient(const AppConfig& cfg)
+    : cfg_(cfg), started_(false), registered_(false) {}
+
+SipClient::~SipClient() { stop(); }
+
+void SipClient::start() {
+    if (started_.load()) return;
+
+    // 1. Create the endpoint. libCreate() brings up pjlib and pjsua's core,
+    //    giving us a live pool factory.
+    ep_.libCreate();
+
+    // 2. Configure logging and the endpoint.
+    pj::EpConfig ep_cfg;
+    ep_cfg.logConfig.level = cfg_.log_level;
+    ep_cfg.logConfig.consoleLevel = cfg_.log_level;
+    if (!cfg_.log_file.empty()) ep_cfg.logConfig.filename = cfg_.log_file;
+
+    ep_cfg.uaConfig.maxCalls = cfg_.max_calls;
+    ep_cfg.uaConfig.threadCnt = 1;
+
+    // Mirror our media parameters into pjsua's conference bridge so that the
+    // tap port needs no resampling (docs/architecture.md §4.1).
+    ep_cfg.medConfig.clockRate = cfg_.audio.clock_rate;
+    ep_cfg.medConfig.sndClockRate = cfg_.audio.clock_rate;
+    ep_cfg.medConfig.channelCount = cfg_.audio.channel_count;
+    ep_cfg.medConfig.audioFramePtime = cfg_.audio.ptime_ms;
+    ep_cfg.medConfig.noVad = true;
+    ep_cfg.medConfig.ecTailLen = 0;
+
+    ep_.libInit(ep_cfg);
+
+    // 3. Register our video device factory.
+    //
+    //    Order matters: pjsua_vid_subsys_init() first creates
+    //    pjmedia_video_format_mgr / converter_mgr / vid_codec_mgr / vid_conf
+    //    and only then calls pjmedia_vid_dev_subsys_init() + driver_init() for
+    //    every built-in device. Registering before libInit() therefore trips
+    //    the "video_format_mgr_instance != NULL" assertion inside
+    //    pjmedia_format_init_video(), because no format manager exists yet.
+    //
+    //    Registering after libInit() is safe: pjmedia_vid_dev_subsys_init() is
+    //    reference counted and pjmedia_vid_register_factory() appends our
+    //    driver to the already initialised list, so pjsua can still resolve it
+    //    via pjmedia_vid_dev_lookup() / as a default device.
+    NullVidDevHost::instance().configure(cfg_.video);
+    pj_status_t status =
+        NullVidDevHost::registerFactory(pjsua_get_pool_factory());
+    if (status != PJ_SUCCESS) {
+        logInfo("warning: failed to register the unisip video device factory");
+    }
+
+    // 4. Headless audio: no sound card at all. The conference bridge is then
+    //    driven by the null sound device's master port.
+    ep_.audDevManager().setNullDev();
+
+    // 5. Create the audio tap port after the bridge exists.
+    audio_port_ = std::make_shared<AudioPort>(cfg_.audio);
+    audio_port_->create("unisip-audio");
+
+    // 6. Account.
+    // Build a sane local identity. Without a registrar we still need a valid
+    // AoR; use the configured username or a generic one.
+    pj::AccountConfig acc_cfg;
+    std::string user = cfg_.sip.username.empty() ? "unisip" : cfg_.sip.username;
+    acc_cfg.idUri = "sip:" + user + "@" +
+                    (cfg_.sip.registrar.empty() ? std::string("localhost")
+                                                : cfg_.sip.registrar);
+
+    if (!cfg_.sip.registrar.empty()) {
+        acc_cfg.regConfig.registrarUri = cfg_.sip.registrar;
+        acc_cfg.regConfig.registerOnAdd = true;
+    } else {
+        acc_cfg.regConfig.registerOnAdd = false;
+    }
+
+    if (!cfg_.sip.username.empty()) {
+        pj::AuthCredInfo cred("digest", cfg_.sip.realm, cfg_.sip.username, 0,
+                              cfg_.sip.password);
+        acc_cfg.sipConfig.authCreds.push_back(cred);
+    }
+
+    // Video: never show windows, and let us drive TX explicitly.
+    acc_cfg.videoConfig.autoShowIncoming = false;
+    acc_cfg.videoConfig.autoTransmitOutgoing = true;
+
+    pjmedia_vid_dev_index cam_id = PJMEDIA_VID_DEFAULT_CAPTURE_DEV;
+    pjmedia_vid_dev_index sink_id = PJMEDIA_VID_DEFAULT_RENDER_DEV;
+    if (lookupVidDev(kNullVidCamName, &cam_id)) {
+        acc_cfg.videoConfig.defaultCaptureDevice = cam_id;
+    }
+    if (lookupVidDev(kNullVidSinkName, &sink_id)) {
+        acc_cfg.videoConfig.defaultRenderDevice = sink_id;
+    }
+
+    // 4. Create the SIP transport. pjsua refuses to add an account without at
+    //    least one transport (pjsua_acc.c asserts tpdata[0] is set), so this
+    //    must happen before create(acc_cfg) below.
+    pj::TransportConfig tp_cfg;
+    tp_cfg.port = cfg_.sip.local_port;
+    ep_.transportCreate(
+        static_cast<pjsip_transport_type_e>(cfg_.sip.transport_type()),
+        tp_cfg);
+
+    logInfo("SIP transport " + cfg_.sip.transport + " listening on port " +
+            std::to_string(cfg_.sip.local_port));
+
+    create(acc_cfg);
+
+    // 5. Flip pjsua into PJSUA_STATE_RUNNING.
+    //
+    //    Without this, makeCall() is accepted but media channel init bails out
+    //    with PJ_EBUSY ("Object is busy"), because pjsua_media_channel_init()
+    //    refuses to run unless pjsua_get_state() == PJSUA_STATE_RUNNING.
+    //    libStart() is the pjsua2 wrapper around pjsua_start(), which performs
+    //    that transition.
+    ep_.libStart();
+
+    started_.store(true);
+
+    logInfo("endpoint started; dial target: " +
+            (cfg_.sip.dial_uri.empty() ? std::string("<none>")
+                                       : cfg_.sip.dial_uri));
+}
+
+void SipClient::stop() {
+    if (!started_.exchange(false)) return;
+
+    {
+        std::lock_guard<std::mutex> lock(call_mutex_);
+        call_.reset();
+    }
+    audio_port_.reset();
+
+    try {
+        ep_.libDestroy();
+    } catch (pj::Error& e) {
+        logInfo(std::string("libDestroy failed: ") + e.info());
+    }
+}
+
+void SipClient::dial() {
+    if (!started_.load()) {
+        logInfo("dial() called before start()");
+        return;
+    }
+    if (cfg_.sip.dial_uri.empty()) {
+        logInfo("dial() called with an empty dial URI");
+        return;
+    }
+
+    pj::CallOpParam prm(true);  // use default call settings
+    prm.opt.audioCount = 1;
+    prm.opt.videoCount = 1;
+
+    std::lock_guard<std::mutex> lock(call_mutex_);
+    call_.reset(new CallSession(*this, cfg_, audio_port_));
+
+    logInfo("dialing " + cfg_.sip.dial_uri);
+    call_->makeCall(cfg_.sip.dial_uri, prm);
+}
+
+bool SipClient::waitForMedia(unsigned timeout_ms) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            std::lock_guard<std::mutex> lock(call_mutex_);
+            if (call_ && call_->mediaReady()) return true;
+            if (call_ && !call_->connected()) {
+                // Still progressing (ringing / early media); keep waiting.
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
+}
+
+void SipClient::onRegState(pj::OnRegStateParam& prm) {
+    pj::AccountInfo ai = getInfo();
+    registered_.store(ai.regIsActive);
+    logInfo(std::string("registration: ") +
+            (ai.regIsActive ? "active" : "inactive") +
+            (prm.code != 0 ? " code=" + std::to_string(prm.code) : ""));
+}
+
+void SipClient::onIncomingCall(pj::OnIncomingCallParam& iprm) {
+    logInfo("incoming call " + std::to_string(iprm.callId) +
+            " accepted (dial-in mode is primary, but we answer anyway)");
+
+    std::lock_guard<std::mutex> lock(call_mutex_);
+    // Bind the wrapper to the existing call id, then answer it. CallSession has
+    // no default-constructed pjsua call of its own in this path.
+    call_.reset(new CallSession(*this, cfg_, audio_port_, iprm.callId));
+
+    try {
+        pj::CallOpParam prm;
+        prm.statusCode = PJSIP_SC_OK;
+        prm.opt.audioCount = 1;
+        prm.opt.videoCount = 1;
+        call_->answer(prm);
+    } catch (pj::Error& e) {
+        logInfo(std::string("answering the incoming call failed: ") +
+                e.info());
+    }
+}
+
+}  // namespace unisip
+// ---------------------------------------------------------------------------
+// SipConfig::transport_type
+//
+// Lives here rather than in the header so config.hpp stays free of pjsip
+// includes and can be reused without linking pjproject.
+// ---------------------------------------------------------------------------
+namespace unisip {
+
+int SipConfig::transport_type() const {
+    if (transport == "tcp") return PJSIP_TRANSPORT_TCP;
+    if (transport == "tls") return PJSIP_TRANSPORT_TLS;
+    if (transport == "udp6") return PJSIP_TRANSPORT_UDP6;
+    if (transport == "tcp6") return PJSIP_TRANSPORT_TCP6;
+    if (transport == "tls6") return PJSIP_TRANSPORT_TLS6;
+    return PJSIP_TRANSPORT_UDP;
+}
+
+}  // namespace unisip

@@ -1,0 +1,253 @@
+// unisip - command line entry point.
+//
+// Typical use:
+//   unisip --uri "sip:3786582316*654321@zoomcrc.com" \
+//          --pcm-in /tmp/mic.pcm --pcm-out /tmp/mix.pcm \
+//          --yuv-in /tmp/cam.i420 --yuv-out /tmp/mix.i420
+//
+// The file based I/O is a development harness: it proves the raw data path
+// end to end without dragging in the real upstream/downstream integration.
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <thread>
+
+#include "unisip/config.hpp"
+#include "unisip/sip/sip_client.hpp"
+
+namespace {
+
+std::atomic<bool> g_stop(false);
+
+void onSignal(int) { g_stop.store(true); }
+
+void printUsage() {
+    std::cout <<
+        "unisip - SIP dial-in gateway with raw PCM/YUV in and out\n"
+        "\n"
+        "  --uri <sip-uri>     meeting dial string, e.g.\n"
+        "                      sip:3786582316*654321@zoomcrc.com\n"
+        "  --registrar <uri>   optional registrar\n"
+        "  --user <name>       auth user\n"
+        "  --password <pass>   auth password\n"
+        "  --local-port <n>    SIP listen port (default 5060)\n"
+        "  --pcm-in <file>     16-bit LE PCM fed into the meeting\n"
+        "  --pcm-out <file>    mixed PCM written out (appended)\n"
+        "  --yuv-in <file>     raw I420 frames fed into the meeting\n"
+        "  --yuv-out <file>    decoded I420 frames written out (appended)\n"
+        "  --audio-rate <n>    conference clock rate (default 16000)\n"
+        "  --width <n>         video width (default 1280)\n"
+        "  --height <n>        video height (default 720)\n"
+        "  --fps <n>           video frame rate (default 25)\n"
+        "  --log-level <n>     pjsua log level 0..6 (default 4)\n"
+        "  --help\n";
+}
+
+bool parseUint(const std::string& s, unsigned* out) {
+    try {
+        *out = static_cast<unsigned>(std::stoul(s));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    unisip::AppConfig cfg;
+
+    std::string pcm_in, pcm_out, yuv_in, yuv_out;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto next = [&](std::string* dst) {
+            if (i + 1 >= argc) return false;
+            *dst = argv[++i];
+            return true;
+        };
+        auto nextUint = [&](unsigned* dst) {
+            std::string v;
+            if (!next(&v)) return false;
+            return parseUint(v, dst);
+        };
+
+        if (arg == "--help" || arg == "-h") {
+            printUsage();
+            return 0;
+        } else if (arg == "--uri") {
+            next(&cfg.sip.dial_uri);
+        } else if (arg == "--registrar") {
+            next(&cfg.sip.registrar);
+        } else if (arg == "--user") {
+            next(&cfg.sip.username);
+        } else if (arg == "--password") {
+            next(&cfg.sip.password);
+        } else if (arg == "--local-port") {
+            nextUint(&cfg.sip.local_port);
+        } else if (arg == "--pcm-in") {
+            next(&pcm_in);
+        } else if (arg == "--pcm-out") {
+            next(&pcm_out);
+        } else if (arg == "--yuv-in") {
+            next(&yuv_in);
+        } else if (arg == "--yuv-out") {
+            next(&yuv_out);
+        } else if (arg == "--audio-rate") {
+            nextUint(&cfg.audio.clock_rate);
+        } else if (arg == "--width") {
+            nextUint(&cfg.video.width);
+        } else if (arg == "--height") {
+            nextUint(&cfg.video.height);
+        } else if (arg == "--fps") {
+            nextUint(&cfg.video.fps_num);
+        } else if (arg == "--log-level") {
+            nextUint(&cfg.log_level);
+        } else {
+            std::cerr << "unknown option: " << arg << "\n";
+            printUsage();
+            return 2;
+        }
+    }
+
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+
+    unisip::SipClient client(cfg);
+
+    try {
+        client.start();
+    } catch (pj::Error& e) {
+        std::cerr << "startup failed: " << e.info() << "\n";
+        return 1;
+    }
+
+    // ---- attach file based taps now that the ports exist -------------------
+
+    std::shared_ptr<std::ofstream> pcm_out_file;
+    if (!pcm_out.empty()) {
+        pcm_out_file = std::make_shared<std::ofstream>(
+            pcm_out, std::ios::binary | std::ios::app);
+        if (!*pcm_out_file) {
+            std::cerr << "cannot open " << pcm_out << " for writing\n";
+            client.stop();
+            return 1;
+        }
+        auto port = client.audioPort();
+        auto file = pcm_out_file;
+        port->setRxCallback([file](const void* data, std::size_t bytes) {
+            file->write(static_cast<const char*>(data),
+                        static_cast<std::streamsize>(bytes));
+            file->flush();
+        });
+    }
+
+    if (!pcm_in.empty()) {
+        // Feed PCM in real time from a background thread. The audio port pulls
+        // 20 ms frames from its ring buffer on the media thread; we only have
+        // to keep the ring topped up at roughly the same rate.
+        static std::thread feeder;
+        auto port = client.audioPort();
+        const unsigned frame_bytes = cfg.audio.frame_bytes();
+        const unsigned interval_ms = cfg.audio.ptime_ms;
+        const std::string path = pcm_in;
+        feeder = std::thread([port, path, frame_bytes, interval_ms]() {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) {
+                std::cerr << "cannot open " << path << " for reading\n";
+                return;
+            }
+            std::vector<char> buf(frame_bytes);
+            while (!g_stop.load()) {
+                in.read(buf.data(), static_cast<std::streamsize>(frame_bytes));
+                const std::streamsize got = in.gcount();
+                if (got <= 0) {
+                    in.clear();
+                    in.seekg(0, std::ios::beg);  // loop the file
+                    continue;
+                }
+                port->pushTx(buf.data(), static_cast<std::size_t>(got));
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(interval_ms));
+            }
+        });
+        feeder.detach();
+    }
+
+    std::shared_ptr<std::ofstream> yuv_out_file;
+    if (!yuv_out.empty()) {
+        yuv_out_file = std::make_shared<std::ofstream>(
+            yuv_out, std::ios::binary | std::ios::app);
+        if (!*yuv_out_file) {
+            std::cerr << "cannot open " << yuv_out << " for writing\n";
+            client.stop();
+            return 1;
+        }
+        auto file = yuv_out_file;
+        unisip::NullVidDevHost::instance().setRxCallback(
+            [file](const void* data, std::size_t bytes) {
+                file->write(static_cast<const char*>(data),
+                            static_cast<std::streamsize>(bytes));
+                file->flush();
+            });
+    }
+
+    if (!yuv_in.empty()) {
+        auto& host = unisip::NullVidDevHost::instance();
+        const unsigned frame_bytes = cfg.video.i420_bytes();
+        const unsigned interval_ms =
+            1000 * cfg.video.fps_denum / cfg.video.fps_num;
+        const std::string path = yuv_in;
+        std::thread([&host, path, frame_bytes, interval_ms]() {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) {
+                std::cerr << "cannot open " << path << " for reading\n";
+                return;
+            }
+            std::vector<char> buf(frame_bytes);
+            while (!g_stop.load()) {
+                in.read(buf.data(), static_cast<std::streamsize>(frame_bytes));
+                const std::streamsize got = in.gcount();
+                if (got < static_cast<std::streamsize>(frame_bytes)) {
+                    in.clear();
+                    in.seekg(0, std::ios::beg);  // loop the file
+                    continue;
+                }
+                host.pushTxFrame(buf.data(), buf.size());
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(interval_ms));
+            }
+        }).detach();
+    }
+
+    // ---- dial --------------------------------------------------------------
+
+    if (cfg.sip.dial_uri.empty()) {
+        std::cerr << "no --uri given; nothing to do\n";
+        client.stop();
+        return 2;
+    }
+
+    try {
+        client.dial();
+    } catch (pj::Error& e) {
+        std::cerr << "dial failed: " << e.info() << "\n";
+        client.stop();
+        return 1;
+    }
+
+    const bool ok =
+        client.waitForMedia(cfg.sip.call_timeout_sec * 1000);
+    std::cout << (ok ? "media established\n" : "timeout waiting for media\n");
+
+    while (!g_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+
+    client.stop();
+    return ok ? 0 : 1;
+}

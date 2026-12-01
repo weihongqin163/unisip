@@ -1,0 +1,75 @@
+/*
+ * unisip - pjproject config_site.h
+ *
+ * This header is included by pjlib/include/pj/config.h for every pjlib /
+ * pjmedia / pjsip translation unit, so it is the single place for
+ * project-wide feature switches.
+ *
+ * Why this file exists: pjproject's autoconf detects video *devices*
+ * (darwin / v4l2 / ...) and archives their object files, but PJMEDIA_HAS_VIDEO
+ * still defaults to 0, which compiles those objects into empty stubs. The
+ * result is a libpjmedia containing no video symbols at all. Enabling it here
+ * is mandatory for unisip's raw YUV requirement.
+ */
+
+#ifndef UNISIP_CONFIG_SITE_H
+#define UNISIP_CONFIG_SITE_H
+
+/* ---------------------------------------------------------------------------
+ * Video
+ * ------------------------------------------------------------------------- */
+
+/* Master switch: pjmedia video conference bridge, format helpers, codecs. */
+#ifndef PJMEDIA_HAS_VIDEO
+#   define PJMEDIA_HAS_VIDEO 1
+#endif
+
+/* Video device subsystem (pjmedia_vid_dev_*). Required both by unisip's own
+ * device factory and by pjsua's headless render path. */
+#ifndef PJMEDIA_VIDEO_DEV_HAS_VIDEO
+#   define PJMEDIA_VIDEO_DEV_HAS_VIDEO 1
+#endif
+
+/* AVI file device: always-available fallback that proves the video device
+ * subsystem is alive even with no camera attached. */
+#ifndef PJMEDIA_VIDEO_DEV_HAS_AVI
+#   define PJMEDIA_VIDEO_DEV_HAS_AVI 1
+#endif
+
+/* Colorbar test source: smoke-test capture device, and the reference
+ * implementation unisip's own factory is modelled on. */
+#ifndef PJMEDIA_VIDEO_DEV_HAS_CBAR_SRC
+#   define PJMEDIA_VIDEO_DEV_HAS_CBAR_SRC 1
+#endif
+
+/* Native platform capture/render. On the Linux deployment target this is
+ * V4L2; on macOS (development host only) it is the AVFoundation device. */
+#if defined(__linux__)
+#   ifndef PJMEDIA_VIDEO_DEV_HAS_V4L2
+#       define PJMEDIA_VIDEO_DEV_HAS_V4L2 1
+#   endif
+#elif defined(__APPLE__)
+#   ifndef PJMEDIA_VIDEO_DEV_HAS_DARWIN
+#       define PJMEDIA_VIDEO_DEV_HAS_DARWIN 1
+#   endif
+#endif
+
+/* libyuv: colorspace conversion and scaling, used to adapt arbitrary incoming
+ * YUV to the configured I420 frame size without a hand-written scaler. */
+#ifndef PJMEDIA_HAS_LIBYUV
+#   define PJMEDIA_HAS_LIBYUV 1
+#endif
+
+/* ---------------------------------------------------------------------------
+ * Audio
+ * ------------------------------------------------------------------------- */
+
+/* Use the resampling conference bridge (conference.c), not the switch board.
+ * The bridge resamples between ports with different clock rates, which lets us
+ * tap at 16 kHz while the meeting negotiates something else.
+ * See docs/architecture.md section 4.1. */
+#ifndef PJMEDIA_CONF_USE_SWITCH_BOARD
+#   define PJMEDIA_CONF_USE_SWITCH_BOARD 0
+#endif
+
+#endif /* UNISIP_CONFIG_SITE_H */

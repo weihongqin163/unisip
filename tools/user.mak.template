@@ -1,0 +1,25 @@
+# unisip - pjproject build overrides.
+#
+# Included by the top-level Makefile via `-include user.mak`, so anything set
+# here applies to every sub-make (pjlib, pjmedia, pjsip, ...).
+#
+# Why this file exists: configure detects the opus *header* via CPPFLAGS but
+# never emits a CFLAGS entry for its include directory, so pjmedia's opus.c
+# fails with "'opus/opus.h' file not found" whenever opus lives outside a
+# default search path (Homebrew on macOS, /usr/local on Linux). Adding the
+# prefix here is less invasive than patching aconfigure.
+
+# Homebrew puts openssl/ffmpeg/opus/vpx headers in $(brew --prefix)/include.
+# Linux deployments usually have them in /usr/include, which is already on the
+# default search path, so this is a harmless no-op there.
+EXTRA_INCLUDE_DIRS := /opt/homebrew/include /usr/local/include
+
+PJ_EXTRA_CFLAGS := $(addprefix -I,$(wildcard $(EXTRA_INCLUDE_DIRS)))
+
+ifeq ($(strip $(PJ_EXTRA_CFLAGS)),)
+  PJ_EXTRA_CFLAGS :=
+endif
+
+# Append to the shared CFLAGS so every compilation unit sees the headers.
+CFLAGS += $(PJ_EXTRA_CFLAGS)
+CXXFLAGS += $(PJ_EXTRA_CFLAGS)
