@@ -942,3 +942,9 @@ level 表因此统一成 `64 00 <level>`（profile_idc 0x64 = High，约束位 0
 一个坑：**不要手工往 fmtp 里塞 `packetization-mode`**。pjmedia 自己会写这一项，
 重复添加会生成畸形行 `packetization-mode=1;packetization-mode=1`。现在只替换
 `profile-level-id`。
+
+**补记**：把 level 声明修正之后，720p 不再需要 `--force-tx-resolution` 了。
+720p = 3600 宏块，正好等于 level 3.1 的 max-fs，pjmedia 的降分辨率判断
+（`mb > max_fs`）不成立，直接按 1280x720 编码。实测不带该开关也是
+`Encoding channel created 1280x720`。这个开关现在只在"要发的尺寸超过协商到的
+level"时才需要，例如向一个只答 level 3.1 的网关发 1080p。
