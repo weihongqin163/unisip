@@ -587,3 +587,84 @@ endif()
 > 教训：**验证必须在全新 clone 上做**。增量构建的旧目录会保留历史产物，
 > 把「依赖了不该存在的东西」这类问题全部藏起来。这一条比它看起来重要得多 ——
 > 前 12 条坑都在旧目录里被发现，唯独这条只有干净 clone 才现形。
+
+### 10.14 退出时 `pjmedia_conf_remove_port` 断言（两个独立成因）
+
+接真实会议时，呼叫和媒体都正常，**但进程退出时 SIGABRT**：
+
+```
+unisip: ../src/pjmedia/conference.c:1637: pjmedia_conf_remove_port:
+  Assertion `conf && port < conf->max_ports' failed.
+```
+
+`pjsua_conf_remove_port()` 是**同步**的（`pjsua_aud.c:987`）：
+
+```c
+status = pjmedia_conf_remove_port(pjsua_var.mconf, (unsigned)id);
+```
+
+所以断言的含义很明确：**在 `pjsua_var.mconf` 已经为 NULL 之后还去移除端口**。
+这背后其实是两个互不相关的错误，先后各犯了一次。
+
+**成因一：不挂断就直接 `libDestroy()`。**
+
+`~Call` 只删除 pjsua2 的包装对象，底层 pjsua call 仍在运行。于是
+`libDestroy()` 拆除呼叫媒体时，调 `pjsua_conf_remove_port(call_med->conf_slot)`
+（`pjsua_aud.c:583`），而会议桥已经先一步被销毁 → `conf == NULL`。
+
+修法：`stop()` 里先 `hangup()`，并**轮询等待** `DISCONNECTED` 再继续销毁。
+
+> 轮询必须在锁外做。`onCallState()` 在 pjsua 线程上跑、也要拿同一把
+> `call_mutex_`，持锁睡眠会直接死锁。
+
+**成因二：AudioPort 活过了 `libDestroy()`（自己写统计代码时踩的）。**
+
+为了打印收发计数，`main()` 里写了：
+
+```cpp
+auto port = client.audioPort();   // shared_ptr，作用域到 main 结束
+... 打印统计 ...
+client.stop();                    // 内部 libDestroy()
+return 0;                         // ← 这里 port 才析构
+```
+
+`port` 的析构发生在 `stop()` **之后**，此时 `pjsua_var.mconf` 已是 NULL，
+`~AudioMediaPort` → `pjsua_conf_remove_port()` → 断言。
+
+修法：把统计代码放进独立作用域，保证 `shared_ptr` 在 `stop()` 之前释放。
+
+只要把这两处都修掉，退出就干净了 —— 这不是竞态，纯粹是顺序问题。
+
+### 10.15 真实会议实测：`sip:123456@47.94.100.64`
+
+上面的验证都是实例互拨。这里记录一次真实 SIP 网关的接入结果（Ubuntu
+24.04，`10.200.0.85` → `47.94.100.64`）。
+
+呼叫流程正常：
+
+```
+CALLING → EARLY → CONNECTING → CONFIRMED
+SDP negotiation done: Success
+Audio updated, stream #0: opus (sendrecv)
+Video updated, stream #1: H264 (sendrecv)
+```
+
+**收**：32 秒内收到 PCM 1,027,200 字节（RMS 1012、峰值 20288、非零 92.4%，
+是真人声而非静音），YUV 486 帧且多数帧亮度直方图丰富（真实画面）。
+
+**发**：注入 660 Hz 正弦 + 纯色交替帧。仅凭我们自己的计数器（`tx=746 帧`）
+还不足以证明发出去 —— 那只说明「我们把帧交给了编码器」。改用 RTCP 计数器：
+
+```
+rtp audio stream 0: tx=1505 pkt / 184 KB, rx=1487 pkt / 232 KB
+rtp video stream 1: tx=3188 pkt / 60 KB,  rx=888 pkt / 638 KB
+```
+
+`txStat.pkt` 非零才真正说明 RTP 包离开了本机。
+
+> 视频 tx 有 3188 包却只有 60 KB，是因为注入的是**纯色帧**，H.264 压得极狠
+> （约 16 字节/帧）。如果是真实摄像头画面，这个比例会完全不同。
+
+结论：`--pcm-in/--pcm-out/--yuv-in/--yuv-out` 四个方向在真实网关上成立。
+
+> 注意 `--yuv-out` 输出的是**裸 I420**，30 秒就是 600+ MB。抓包时留意磁盘。

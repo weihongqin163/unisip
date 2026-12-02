@@ -77,6 +77,10 @@ public:
     // The audio tap/inject port. Valid after start().
     std::shared_ptr<AudioPort> audioPort() const { return audio_port_; }
 
+    // Print per-media RTP counters (packets/bytes in each direction) via
+    // RTCP. Must be called before stop(): afterwards the streams are gone.
+    void logStreamStats();
+
     // ---- pj::Account callbacks -------------------------------------------
 
     void onRegState(pj::OnRegStateParam& prm) override;

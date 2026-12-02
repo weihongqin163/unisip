@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "unisip/config.hpp"
+#include "unisip/media/null_vid_dev.hpp"
 #include "unisip/sip/sip_client.hpp"
 
 namespace {
@@ -257,6 +258,34 @@ int main(int argc, char* argv[]) {
     while (!g_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
+
+    // Report what actually flowed. Without this the only evidence a run did
+    // anything is the presence of output files, which cannot distinguish
+    // "received real frames" from "received silence" or "sent nothing".
+    // NOTE: the shared_ptr must die before client.stop(). Keeping an
+    // AudioPort alive past libDestroy() means its destructor later calls
+    // pjsua_conf_remove_port() with pjsua_var.mconf already NULL, which trips
+    //     conference.c:1637: Assertion `conf && port < conf->max_ports' failed
+    // pjsua_conf_remove_port() is synchronous, so this is not a race: the
+    // ordering simply has to be right.
+    {
+        auto port = client.audioPort();
+        if (port) {
+            std::cout << "[stats] audio: tx=" << port->txFrames()
+                      << " frames rx=" << port->rxFrames()
+                      << " frames underruns=" << port->txUnderruns() << "\n";
+        }
+    }
+    {
+        auto& host = unisip::NullVidDevHost::instance();
+        std::cout << "[stats] video: tx=" << host.txFrames()
+                  << " frames rx=" << host.rxFrames() << " frames\n";
+    }
+
+    // Per-stream RTP counters. This is what proves the send direction really
+    // transmitted: our own frame counters only show that we handed frames to
+    // the encoder, not that packets left the machine.
+    client.logStreamStats();
 
     client.stop();
     return ok ? 0 : 1;

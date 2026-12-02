@@ -270,8 +270,86 @@ void SipClient::start() {
                                        : cfg_.sip.dial_uri));
 }
 
+void SipClient::logStreamStats() {
+    CallSession* call = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(call_mutex_);
+        call = call_.get();
+    }
+    if (!call) {
+        logInfo("rtp stats: no call");
+        return;
+    }
+
+    // RTCP reports need a few seconds of traffic before they mean anything, so
+    // early callers will see zeros rather than errors.
+    pj::CallInfo ci;
+    try {
+        ci = call->getInfo();
+    } catch (pj::Error& e) {
+        logInfo(std::string("rtp stats: ") + e.info());
+        return;
+    }
+
+    for (unsigned i = 0; i < ci.media.size(); ++i) {
+        const bool is_video = (ci.media[i].type == PJMEDIA_TYPE_VIDEO);
+        const std::string kind = is_video ? "video" : "audio";
+        try {
+            pj::StreamStat st = call->getStreamStat(i);
+            logInfo("rtp " + kind + " stream " + std::to_string(i) +
+                    ": tx=" + std::to_string(st.rtcp.txStat.pkt) + " pkt / " +
+                    std::to_string(st.rtcp.txStat.bytes / 1024) + " KB" +
+                    ", rx=" + std::to_string(st.rtcp.rxStat.pkt) + " pkt / " +
+                    std::to_string(st.rtcp.rxStat.bytes / 1024) + " KB");
+        } catch (pj::Error& e) {
+            logInfo("rtp " + kind + " stream " + std::to_string(i) +
+                    ": unavailable (" + e.info() + ")");
+        }
+    }
+}
+
 void SipClient::stop() {
     if (!started_.exchange(false)) return;
+
+    // Hang up first, and wait for the INVITE to actually terminate.
+    //
+    // The order matters. ~Call only deletes the pjsua2 wrapper; the underlying
+    // pjsua call keeps running, and its media channel stays connected to our
+    // AudioPort. Destroying the port at that point removes a conference bridge
+    // port that the call still references, and libDestroy then trips:
+    //
+    //   conference.c:1637: pjmedia_conf_remove_port:
+    //     Assertion `conf && port < conf->max_ports' failed
+    //
+    // (Observed on a real gateway: the call worked, the captured PCM/YUV were
+    // correct, but the process died with SIGABRT on shutdown.)
+    CallSession* call = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(call_mutex_);
+        call = call_.get();
+    }
+
+    if (call) {
+        try {
+            if (call->getInfo().state != PJSIP_INV_STATE_DISCONNECTED) {
+                pj::CallOpParam prm;  // statusCode 0 -> pjsua picks a default
+                call->hangup(prm);
+            }
+        } catch (pj::Error& e) {
+            logInfo(std::string("hangup: ") + e.info());
+        }
+
+        // Poll outside the lock: onCallState() runs on the pjsua thread and
+        // needs the mutex, so holding it here would deadlock.
+        for (int i = 0; i < 150; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            try {
+                if (call->getInfo().state == PJSIP_INV_STATE_DISCONNECTED) break;
+            } catch (pj::Error&) {
+                break;  // already gone
+            }
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(call_mutex_);
