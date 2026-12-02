@@ -1021,6 +1021,52 @@ kbps，动态画面才会顶到预算附近。声明超过链路能力则可能�
 
 ---
 
+## 从零构建验证（可复现性）
+
+要求是：换一台机器、重新 clone、重新编译，当前所有改动都能恢复。2026-12-02 在
+Linux 构建机上实测通过。
+
+```bash
+git clone git@github.com:weihongqin163/unisip.git /tmp/fresh-unisip
+cd /tmp/fresh-unisip
+./tools/build_pjproject.sh                                  # clone 2.15.1 + 打补丁 + 全量编译
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j32
+```
+
+| 检查项 | 结果 |
+|---|---|
+| 补丁是否自动应用 | `grep -c UNISIP_IGNORE_H264_LEVEL` = 2 |
+| G.722.1 是否编进去 | `config_site.h` 有 `PJMEDIA_HAS_G7221_CODEC 1`，`libpjmedia-codec.a` 里有 `T pjmedia_codec_g7221_init` |
+| 二进制 | 10.8 MB，`--help` 列出全部 4 个新视频参数 |
+| 音频协商 | `Audio updated, stream #0: G7221 (sendrecv)` |
+| 视频协商 | offer `64001f` ↔ answer `64001f`（High / level 3.1） |
+| 发送尺寸 | `Encoding channel created 1280x720` |
+| 接收尺寸 | 首帧 1382400 字节 = 1280x720 |
+| 带宽声明 | `b=TIAS:1300000`（默认 1300 kbps） |
+| 工作区 | `68dc064`，`git status` 干净 |
+
+能够复现的关键是**改动都落在仓库里，而不是散落在被忽略的目录**：
+
+| 仓库里的东西 | 作用 |
+|---|---|
+| `patches/pjproject/0001-skip-h264-level-downscale.patch` | 唯一一处对 pjproject 源码的修改 |
+| `tools/config_site.h.template` | 视频开关、G.722.1 开关、混音桥配置 |
+| `tools/user.mak.template` | 编译选项 |
+| `tools/build_pjproject.sh` | 固定 2.15.1、自动 clone、自动打补丁、`make clean` 后全量编译 |
+
+`third_party/pjproject` 和 `build` 是按上表重新生成的产物，所以不进仓库。
+脚本在 `make` 之前总是先 `make clean`，因此 `config_site.h` 这类头文件改动一定会
+生效（pjproject 不跟踪头文件依赖，增量编译会静默保留旧目标文件，G.722.1 那次就是
+这么被骗过去的）。
+
+**依赖不在仓库里，需要宿主机自备**：gcc/clang、cmake、`libavcodec-dev`（或
+`libopenh264-dev`）用于 H.264、`libssl-dev`（走 TLS 时）、以及 clone pjproject 时
+到 github 的网络。缺少 H.264 后端时脚本会打印警告而不是静默产出无视频的二进制。
+
+
+---
+
 ## TODO/Optimizing
 
 使用 `--tx-bitrate` 时有两件事必须记住，它们不是 bug，是这个协商模型的固有性质。
