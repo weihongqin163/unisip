@@ -34,6 +34,10 @@ third_party/pjproject/
 *.wav
 *.h264
 *.mp4
+# ...except the capture assets we deliberately keep, so the numbers in
+# downloads/README.md can be re-checked against the files they came from.
+!downloads/*.wav
+!downloads/*.mp4
 
 # ---------------------------------------------------------------------------
 # Editors and OS noise
