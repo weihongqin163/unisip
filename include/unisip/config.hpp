@@ -88,6 +88,11 @@ struct VideoConfig {
     unsigned rx_height = 720;
 
     unsigned fps_num = 25;
+    // Declared video bitrate in kbps. 0 means "derive from the resolution".
+    // This is what goes into b=TIAS in our offer, and pjmedia's H.264 default
+    // is 256 kbps, which is far too low for 720p -- it is the reason the
+    // picture looked soft even after the resolution was right.
+    unsigned bitrate_kbps = 0;
     unsigned fps_denum = 1;
 
     // Same semantics as AudioConfig::preferred_codecs.

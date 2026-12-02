@@ -113,6 +113,7 @@ cmake --build build -j
 | `--width` / `--height` | 直接指定发送像素尺寸，优先级高于 `--tx-resolution` |
 | `--audio-codec` | 音频 codec 优先级，默认 `g7221,g722,opus` |
 | `--video-codec` | 视频 codec，默认 `H264` |
+| `--tx-bitrate` | 视频码率（kbps），默认按分辨率自动取 700/1300/2500，0 = 自动 |
 | `--force-tx-resolution` | 无视对端 SDP 声明的 H.264 level，强制按请求分辨率编码 |
 | `--codec-fallback` | 列表外的 codec 降为低优先级保留（默认开启） |
 | `--no-codec-fallback` | 列表外的 codec 全部禁用，协商失败宁可不通 |
@@ -123,6 +124,11 @@ cmake --build build -j
 
 `--rx-resolution` 是**上限**而不是目标：对端发 640x360 就原样收，发 1920x1080
 才缩到上限。只会缩小，绝不会放大。
+
+码率同样是声明出来的：`b=TIAS` 由 `encFmt.maxBps` 生成，网关会原样镜像回来，
+并且它自己的编码器也按这个带宽配。pjproject 的 H.264 默认只声明 256 kbps，这就是
+以前画面发软的原因；现在按分辨率自动取 700/1300/2500 kbps，可用 `--tx-bitrate`
+覆盖。
 
 它同时决定我们对外声明的 H.264 档位（720p → level 3.1 High，1080p → level 4.0
 High）。这一步很关键：网关是按我们声明的 level 决定发多大的，声明低了它只发

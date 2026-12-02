@@ -527,6 +527,16 @@ void SipClient::applyVideoFormat() {
         param.encFmt.fpsNum = static_cast<int>(cfg_.video.fps_num);
         param.encFmt.fpsDenum = static_cast<int>(cfg_.video.fps_denum);
 
+        // The offered b=TIAS comes from max_bps, and pjmedia then clamps our
+        // encoder to 3/4 of whatever the peer echoes back. Declaring the target
+        // here is therefore the only way to raise the bitrate: the H.264
+        // descriptor hardcodes 256 kbps for every resolution.
+        if (cfg_.video.bitrate_kbps) {
+            const pj_uint32_t bps = cfg_.video.bitrate_kbps * 1000;
+            param.encFmt.maxBps = bps;
+            param.encFmt.avgBps = bps * 3 / 4;
+        }
+
         // Advertise a level that matches the resolution we accept, so the peer
         // is willing to send it. Without this we keep announcing level 3.0 and
         // get 4CIF back however large --rx-resolution is.
@@ -547,7 +557,10 @@ void SipClient::applyVideoFormat() {
 
         logInfo("video encoder set to " + std::to_string(cfg_.video.width) + "x" +
                 std::to_string(cfg_.video.height) + "@" +
-                std::to_string(cfg_.video.fps_num) + " on " + video_codec_id_);
+                std::to_string(cfg_.video.fps_num) + ", " +
+                std::to_string(param.encFmt.avgBps / 1000) + " kbps avg / " +
+                std::to_string(param.encFmt.maxBps / 1000) + " kbps max, on " +
+                video_codec_id_);
 
         // Read back, because "set accepted" and "set stored" are not the same
         // thing and the encoder ends up using whatever is stored here.

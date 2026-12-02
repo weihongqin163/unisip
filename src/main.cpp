@@ -50,6 +50,10 @@ void printUsage() {
         "                      (default g7221,g722,opus; lower ones are fallbacks)\n"
         "  --video-codec <ids> preferred video codecs (default H264)\n"
         "  --tx-resolution <r> size we send: 720p | 1080p | 640p (default 720p)\n"
+        "  --tx-bitrate <kbps>\n"
+        "                      video bitrate we ask for; pjmedia defaults to 256\n"
+        "                      kbps which is far too low for 720p (0 = pick from\n"
+        "                      the resolution)\n"
         "  --force-tx-resolution\n"
         "                      send the requested size even when the peer's SDP\n"
         "                      declares a lower H.264 level. Some gateways advertise\n"
@@ -139,6 +143,8 @@ int main(int argc, char* argv[]) {
             next(&cfg.video.tx_resolution);
         } else if (arg == "--rx-resolution") {
             next(&cfg.video.rx_resolution);
+        } else if (arg == "--tx-bitrate") {
+            nextUint(&cfg.video.bitrate_kbps);
         } else if (arg == "--force-tx-resolution") {
             force_tx_resolution = true;
         } else if (arg == "--no-codec-fallback") {
@@ -182,6 +188,23 @@ int main(int argc, char* argv[]) {
         }
         cfg.video.rx_width = rw;
         cfg.video.rx_height = rh;
+
+        // pjmedia's H.264 default is 256 kbps for every size, which is fine for
+        // 720x480@15 and far too low for 720p/1080p. Scale with the pixel count
+        // unless the caller was explicit.
+        if (cfg.video.bitrate_kbps == 0) {
+            const unsigned px = cfg.video.width * cfg.video.height;
+            if (px >= 1920 * 1080) {
+                cfg.video.bitrate_kbps = 2500;
+            } else if (px >= 1280 * 720) {
+                cfg.video.bitrate_kbps = 1300;
+            } else {
+                cfg.video.bitrate_kbps = 700;
+            }
+        }
+        std::cout << "video: send " << cfg.video.width << "x" << cfg.video.height
+                  << " at up to " << cfg.video.bitrate_kbps << " kbps, receive cap "
+                  << cfg.video.rx_width << "x" << cfg.video.rx_height << "\n";
     }
 
     // pjmedia's H.264 level clamp reads this once, on first use.
