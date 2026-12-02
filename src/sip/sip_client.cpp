@@ -3,6 +3,8 @@
 
 #include <pj/log.h>
 #include <pjmedia-videodev/videodev.h>
+#include <pjmedia/codec.h>
+#include <pjmedia/vid_codec.h>
 #include <pjsua-lib/pjsua.h>
 
 #include <chrono>
@@ -177,6 +179,10 @@ void SipClient::start() {
 
     ep_.libInit(ep_cfg);
 
+    // Restrict/prefer codecs before any account or call exists, so the very
+    // first SDP offer already reflects the preference.
+    applyCodecPreferences();
+
     // 3. Register our video device factory.
     //
     //    Order matters: pjsua_vid_subsys_init() first creates
@@ -268,6 +274,156 @@ void SipClient::start() {
     logInfo("endpoint started; dial target: " +
             (cfg_.sip.dial_uri.empty() ? std::string("<none>")
                                        : cfg_.sip.dial_uri));
+}
+
+namespace {
+
+// Split "G722,opus" into {"G722","opus"}, trimming spaces and dropping empties.
+std::vector<std::string> splitCodecList(const std::string& csv) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : csv) {
+        if (c == ',') {
+            if (!cur.empty()) out.push_back(cur);
+            cur.clear();
+        } else if (c != ' ' && c != '\t') {
+            cur.push_back(c);
+        }
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+// Codec IDs look like "G722/8000/1" or "H264/90000/1". The user names them
+// "g722" / "h264", so compare only the encoding-name part, case-insensitively.
+bool codecIdMatches(const std::string& codec_id, const std::string& wanted) {
+    const std::string name = codec_id.substr(0, codec_id.find('/'));
+    if (name.size() != wanted.size()) return false;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const char a = static_cast<char>(std::tolower(name[i]));
+        const char b = static_cast<char>(std::tolower(wanted[i]));
+        if (a != b) return false;
+    }
+    return true;
+}
+
+constexpr pj_uint8_t kTopPriority = 255;
+// Keep DTMF working even in strict mode: telephone-event carries the RFC 4733
+// digits, and disabling it would break IVR navigation in the meeting.
+constexpr pj_uint8_t kTelephoneEventPriority = 128;
+bool isTelephoneEvent(const std::string& codec_id) {
+    return codecIdMatches(codec_id, "telephone-event");
+}
+
+// Used only for the "requested codec not built in" diagnostic.
+std::string allCodecIds(const pj::CodecInfoVector2& codecs) {
+    std::string out;
+    for (std::size_t i = 0; i < codecs.size(); ++i) {
+        if (i) out += ", ";
+        out += codecs[i].codecId;
+    }
+    return out.empty() ? "(none)" : out;
+}
+
+}  // namespace
+
+void SipClient::applyCodecPreferences() {
+    const std::vector<std::string> audio_pref =
+        splitCodecList(cfg_.audio.preferred_codecs);
+    const std::vector<std::string> video_pref =
+        splitCodecList(cfg_.video.preferred_codecs);
+
+    // ---- audio ---------------------------------------------------------
+    // codecEnum2() enumerates the audio codec manager only (pjsua_enum_codecs
+    // uses pjmedia_codec_mgr); video needs the separate pass below.
+    if (!audio_pref.empty()) {
+        try {
+            pj::CodecInfoVector2 codecs = ep_.codecEnum2();
+            std::vector<bool> claimed(codecs.size(), false);
+
+            // Assign descending priorities to the preferred list.
+            pj_uint8_t prio = kTopPriority;
+            for (const std::string& want : audio_pref) {
+                bool found = false;
+                for (std::size_t i = 0; i < codecs.size(); ++i) {
+                    if (claimed[i]) continue;
+                    if (!codecIdMatches(codecs[i].codecId, want)) continue;
+                    ep_.codecSetPriority(codecs[i].codecId, prio);
+                    logInfo("audio codec " + codecs[i].codecId +
+                            " -> priority " + std::to_string(prio));
+                    claimed[i] = true;
+                    found = true;
+                    if (prio > 1) --prio;
+                }
+                if (!found) {
+                    logInfo("warning: requested audio codec '" + want +
+                            "' is not built in; available: " + allCodecIds(codecs));
+                }
+            }
+
+            // Everything else: disabled, or demoted to the floor in fallback mode.
+            for (std::size_t i = 0; i < codecs.size(); ++i) {
+                if (claimed[i]) continue;
+                if (isTelephoneEvent(codecs[i].codecId)) {
+                    ep_.codecSetPriority(codecs[i].codecId, kTelephoneEventPriority);
+                    continue;
+                }
+                const pj_uint8_t p = cfg_.audio.fallback_allowed ? 1 : 0;
+                ep_.codecSetPriority(codecs[i].codecId, p);
+            }
+        } catch (pj::Error& e) {
+            logInfo(std::string("audio codec setup failed: ") + e.info());
+        }
+    }
+
+    // ---- video ---------------------------------------------------------
+    if (!video_pref.empty()) {
+        pjmedia_vid_codec_mgr* mgr = pjmedia_vid_codec_mgr_instance();
+        if (!mgr) {
+            logInfo("warning: no video codec manager; skipping video preferences");
+            return;
+        }
+
+        pjmedia_vid_codec_info infos[32];
+        unsigned count = PJ_ARRAY_SIZE(infos);
+        if (pjmedia_vid_codec_mgr_enum_codecs(mgr, &count, infos, nullptr)
+                != PJ_SUCCESS) {
+            logInfo("warning: cannot enumerate video codecs");
+            return;
+        }
+
+        std::vector<bool> claimed(count, false);
+        pj_uint8_t prio = kTopPriority;
+        for (const std::string& want : video_pref) {
+            bool found = false;
+            for (unsigned i = 0; i < count; ++i) {
+                if (claimed[i]) continue;
+                char idbuf[64];
+                pjmedia_vid_codec_info_to_id(&infos[i], idbuf, sizeof(idbuf));
+                if (!codecIdMatches(idbuf, want)) continue;
+
+                pj_str_t id = pj_str(idbuf);
+                pjmedia_vid_codec_mgr_set_codec_priority(mgr, &id, prio);
+                logInfo(std::string("video codec ") + idbuf +
+                        " -> priority " + std::to_string(prio));
+                claimed[i] = true;
+                found = true;
+                if (prio > 1) --prio;
+            }
+            if (!found) {
+                logInfo("warning: requested video codec '" + want + "' is not built in");
+            }
+        }
+
+        for (unsigned i = 0; i < count; ++i) {
+            if (claimed[i]) continue;
+            char idbuf[64];
+            pjmedia_vid_codec_info_to_id(&infos[i], idbuf, sizeof(idbuf));
+            pj_str_t id = pj_str(idbuf);
+            pjmedia_vid_codec_mgr_set_codec_priority(
+                mgr, &id, cfg_.video.fallback_allowed ? 1 : 0);
+        }
+    }
 }
 
 void SipClient::logStreamStats() {

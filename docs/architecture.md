@@ -668,3 +668,47 @@ rtp video stream 1: tx=3188 pkt / 60 KB,  rx=888 pkt / 638 KB
 结论：`--pcm-in/--pcm-out/--yuv-in/--yuv-out` 四个方向在真实网关上成立。
 
 > 注意 `--yuv-out` 输出的是**裸 I420**，30 秒就是 600+ MB。抓包时留意磁盘。
+
+### 10.16 限制/优选 codec：G722 + H264
+
+需求是「限制自己接收的语音，优先用 G722；视频优先用 H.264」。实现要点：
+
+**音频**用 pjsua2 的 `codecEnum2()` + `codecSetPriority()` 就够了。注意
+`pjsua_enum_codecs()` 内部走 `pjmedia_codec_mgr`（`pjsua_media.c:4602`），
+**只列音频 codec**。
+
+**视频没有等价的 pjsua2 API** —— pjsua2 只暴露了音频的枚举，`pjsua.h` 里也
+只有 `pjsua_vid_codec_set_priority()` 而没有 `pjsua_vid_codec_get_info()`。
+要枚举必须下到 pjmedia 层：
+
+```cpp
+pjmedia_vid_codec_mgr *mgr = pjmedia_vid_codec_mgr_instance();
+pjmedia_vid_codec_info infos[32]; unsigned count = PJ_ARRAY_SIZE(infos);
+pjmedia_vid_codec_mgr_enum_codecs(mgr, &count, infos, nullptr);
+pjmedia_vid_codec_info_to_id(&infos[i], idbuf, sizeof(idbuf));   // "H264/..."
+pjmedia_vid_codec_mgr_set_codec_priority(mgr, &id, prio);
+```
+
+> 注意 codec ID 的实际取值和直觉不同：G.722 在 pjmedia 里是 **`G722/16000/1`**
+> （G.722 本身就是 16 kHz 采样），虽然 SDP 里按 RFC 3551 写作 `G722/8000`。
+> 视频侧 `pjmedia_vid_codec_info_to_id()` 产出的是 `H264/100` 这类形式，不带
+> 时钟率。所以匹配只能按 **"/" 之前的部分**（encoding name）做，不能整串比较。
+
+**"限制" 的实现**：首选 codec 给 255，同类型其余 codec 设 0（禁用）。加
+`--codec-fallback` 时改为设 1，保留连通性。`telephone-event` 单独保到 128 ——
+否则会议里的 IVR 按键（RFC 4733）会失效。
+
+效果（真实会议 `sip:123456@47.94.100.64`）：
+
+| | 改之前 | 改之后 |
+|---|---|---|
+| audio offer | `RTP/AVP 96 97 98 99 3 0 8 9 100 120-123`（11 种） | `RTP/AVP 9 120`（G722 + DTMF） |
+| video offer | `RTP/AVP 100 104 107 96`（H264/VP8/VP9/H263） | `RTP/AVP 100`（H264） |
+| 协商结果 | opus + H264 | **G722 + H264** |
+
+带宽可以互相印证：opus 时约 124 B/包（≈50 kbps），换成 G722 后
+196 KB / 1255 包 = **159.9 B/包**，正是 G.722 的固定 64 kbps。
+
+**另一个发现**：即使不传 `--yuv-in`，视频 RTP 依然在发 —— 我们的采集设备在
+队列空时返回**黑帧**，编码器照常以 25fps 编码并发送（2266 包只有 26 KB，
+黑帧压缩率极高）。这是有意的设计，避免视频流停发导致对端判定超时。

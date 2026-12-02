@@ -81,6 +81,11 @@ public:
     // RTCP. Must be called before stop(): afterwards the streams are gone.
     void logStreamStats();
 
+    // Build the SDP codec offer from AppConfig::preferred_codecs.
+    // Must run after libInit() (the codec managers exist by then)
+    // and before the account/call is created.
+    void applyCodecPreferences();
+
     // ---- pj::Account callbacks -------------------------------------------
 
     void onRegState(pj::OnRegStateParam& prm) override;

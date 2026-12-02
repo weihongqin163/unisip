@@ -45,6 +45,12 @@ void printUsage() {
         "  --height <n>        video height (default 720)\n"
         "  --fps <n>           video frame rate (default 25)\n"
         "  --log-level <n>     pjsua log level 0..6 (default 4)\n"
+        "  --audio-codec <ids> preferred audio codecs, comma separated\n"
+        "                      (default G722; others disabled unless --codec-fallback)\n"
+        "  --video-codec <ids> preferred video codecs (default H264)\n"
+        "  --codec-fallback    keep other codecs enabled at low priority instead of\n"
+        "                      disabling them, so a peer without the preferred codec\n"
+        "                      can still connect\n"
         "  --listen            stay up and answer inbound calls, do not dial\n"
         "  --help\n";
 }
@@ -110,6 +116,13 @@ int main(int argc, char* argv[]) {
             nextUint(&cfg.video.fps_num);
         } else if (arg == "--log-level") {
             nextUint(&cfg.log_level);
+        } else if (arg == "--audio-codec") {
+            next(&cfg.audio.preferred_codecs);
+        } else if (arg == "--video-codec") {
+            next(&cfg.video.preferred_codecs);
+        } else if (arg == "--codec-fallback") {
+            cfg.audio.fallback_allowed = true;
+            cfg.video.fallback_allowed = true;
         } else if (arg == "--listen") {
             listen_only = true;
         } else {

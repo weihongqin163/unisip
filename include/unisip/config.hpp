@@ -26,6 +26,22 @@ struct AudioConfig {
 
     unsigned bits_per_sample = 16;
 
+    // Codec preference list, comma separated ("G722" or "G722,opus").
+    //
+    // The first entry becomes the most preferred codec; everything else of the
+    // same media type is disabled unless fallback_allowed is set. This is what
+    // "restrict the audio we send/receive" means in practice: the SDP offer
+    // then advertises only these codecs.
+    std::string preferred_codecs = "G722";
+
+    // false (default): disable every other audio codec, so the offer contains
+    //                  only preferred_codecs. A peer that supports none of them
+    //                  rejects the call.
+    // true:            keep the others enabled at a lower priority, so the call
+    //                  still succeeds but the preferred codec wins whenever the
+    //                  peer also supports it.
+    bool fallback_allowed = false;
+
     // Bytes in one frame as seen by the conference bridge.
     unsigned frame_bytes() const {
         return clock_rate * ptime_ms / 1000 * channel_count *
@@ -46,6 +62,12 @@ struct VideoConfig {
     unsigned height = 720;
     unsigned fps_num = 25;
     unsigned fps_denum = 1;
+
+    // Same semantics as AudioConfig::preferred_codecs. Note that some gateways
+    // advertise an H.264 level below what our resolution needs (e.g.
+    // max-fs=1584 at 720p); see docs/architecture.md section 10.15.
+    std::string preferred_codecs = "H264";
+    bool fallback_allowed = false;
 
     // Size in bytes of one I420 frame.
     unsigned i420_bytes() const {
