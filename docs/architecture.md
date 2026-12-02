@@ -896,3 +896,40 @@ video RX first frame: 608256 bytes                                 <- 实际收�
 退出时日志里有一条 `pjsua_call_get_info ... INVITE session already terminated`，
 是 pjsua2 在挂断后查询已终止呼叫的自打印，发生在 `PJSUA state changed:
 CLOSING` 之前，之后正常销毁，不影响退出。
+
+### 10.22 为什么收到的是 704x576 而不是 720p
+
+`--rx-resolution 720p` 是**上限**，不是"请对方发 720p"。真实网关那一路就是
+704x576，低于上限，所以按"只缩不放"原样收。这不是 bug，而是三个事实叠在一起：
+
+**1. SDP 里没有任何字段能要求对方发多大。** 视频分辨率不在 `m=video`/`rtpmap`
+里协商。唯一的机制是 `a=imageattr`（RFC 6236），但 pjproject 2.15.1 完全不实现它：
+
+```
+grep -rn 'imageattr' third_party/pjproject/pjmedia/src/ third_party/pjproject/pjsip/src/
+（无任何结果）
+```
+
+网关也没发 imageattr。所以双方都没有"我要收 1280x720"这个表达能力。
+
+**2. 网关自己的编码器就配在 4CIF 上限。** 它 answer 里的视频段：
+
+```
+m=video 30156 RTP/AVP 100
+b=TIAS:256000
+a=fmtp:100 profile-level-id=42801e; packetization-mode=1
+a=rtcp-fb:* nack pli
+```
+
+`42801e` = level 3.0，max-fs 1620。而 704x576 = 44x36 = **1584 宏块**，正好是
+level 3.0 下 4:3 能塞进去的最大整数宏块（1607 就是上限 1620 附近）。也就是说
+**它发的就是自己档位允许的最大画面**，再大就得改它的视频配置。
+
+旁证：它把带宽也钉死了 `b=TIAS:256000`（256 kbps），我们实测收到
+205 kbps —— 正好在这个上限之下。720p 塞进 256 kbps 也不现实。
+
+**3. 我们不放大。** 这是先前定下的语义：小于上限的原样收，超过上限的才缩。
+要把 704x576 变成 1280x720 只能靠插值补点，画面不会变清楚，所以不做。
+
+因此想真正收到 720p，只有一条路：让对端（会议网关/主持人）把视频档位调到
+720p/level 3.1 以上并放开带宽。我们这边加什么参数都不会让它改变发送分辨率。
