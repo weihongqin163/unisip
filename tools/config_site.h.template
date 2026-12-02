@@ -42,8 +42,21 @@
 #   define PJMEDIA_VIDEO_DEV_HAS_CBAR_SRC 1
 #endif
 
-/* Native platform capture/render. On the Linux deployment target this is
- * V4L2; on macOS (development host only) it is the AVFoundation device. */
+/* Native platform capture/render.
+ *
+ * unisip never uses a real camera or screen: video comes from and goes to our
+ * own device factory (unisip-cam / unisip-sink), and the deployment target is a
+ * headless server. Enabling the platform backend therefore buys nothing and
+ * costs build dependencies:
+ *
+ *   V4L2  needs libv4l-dev, and without it v4l2_dev.c fails to compile with
+ *         "fatal error: libv4l2.h: No such file or directory".
+ *   Darwin needs AVFoundation/Metal and, more importantly, tries to open real
+ *         capture hardware at runtime on the macOS dev box.
+ *
+ * Both stay off by default. Define PJMEDIA_VIDEO_DEV_HAS_V4L2 yourself if you
+ * really want to read frames from /dev/video* instead of injecting them. */
+#if 0
 #if defined(__linux__)
 #   ifndef PJMEDIA_VIDEO_DEV_HAS_V4L2
 #       define PJMEDIA_VIDEO_DEV_HAS_V4L2 1
@@ -52,6 +65,7 @@
 #   ifndef PJMEDIA_VIDEO_DEV_HAS_DARWIN
 #       define PJMEDIA_VIDEO_DEV_HAS_DARWIN 1
 #   endif
+#endif
 #endif
 
 /* libyuv: colorspace conversion and scaling, used to adapt arbitrary incoming

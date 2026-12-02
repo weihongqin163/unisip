@@ -148,16 +148,31 @@ client.dial();
 空壳、ffmpeg 版本误判、OpenSSL 头文件、视频工厂注册时机、`libStart()` 缺失等），
 以及可复现的 PCM 双向验证方法。
 
-已实测通过：
+全部四个方向都已在 **Ubuntu 24.04 x86_64** 上端到端跑通（两个 unisip 实例
+互拨，不使用任何现成 pjsua 对端）：
 
-- 编译：pjproject 2.15.1 + 视频，macOS arm64；
-- SIP 状态机：`NULL → CREATED → INIT → STARTING → RUNNING`；
-- 呼叫：`CALLING → CONNECTING → CONFIRMED`，音频双向 `sendrecv`；
-- **PCM 注入与抽取**：注入 440 Hz 正弦（振幅 12000），经对端 `--auto-loop`
-  回送后捕获到 RMS ≈ 8218 / 峰值 ≈ 17423。
+| 方向 | 参数 | 实测结果 |
+|---|---|---|
+| 注入 PCM | `--pcm-in` | 注入 440 Hz 正弦，对端捕获 **437.8 Hz**（过零率估算），RMS 8576 |
+| 抽取 PCM | `--pcm-out` | 25 秒收到 803,200 字节，非零样本 99.6% |
+| 注入 YUV | `--yuv-in` | 注入黑白交替帧，对端还原出 `235/16/128` 亮度序列 |
+| 抽取 YUV | `--yuv-out` | 45 整帧 × 1,382,400 字节，H.264 `sendrecv` |
 
-视频的端到端联调在 macOS 上受对端限制（pjsua 会尝试打开真实摄像头和 Metal
-渲染），需要在 Linux 上补齐；设备工厂与协商流程本身的代码路径已经跑通。
+视频用的判据不是「有没有字节」，而是**注入内容能否在对端被认出来**：喂进去
+的偶数帧近白（Y=235）、奇数帧近黑（Y=16），接收端解出来的亮度序列是
+`235, 128, 16, 16, 128, 235, ...` —— 图案完全对应，说明裸 YUV 是逐帧透传的，
+而不是黑屏占位。
+
+设备选择也在运行时日志里得到确认：
+
+```
+[unisip] audio wired on media 0 (tx/rx both directions)
+[unisip] video RX window 0 -> unisip-sink device
+[unisip] video TX: unisip-cam device feeds encoder
+```
+
+即 pjsua 确实把解码结果送进了我们自己的 `unisip-sink`，编码器也确实从
+`unisip-cam` 拉帧。
 
 ---
 

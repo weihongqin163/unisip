@@ -44,6 +44,7 @@ void printUsage() {
         "  --height <n>        video height (default 720)\n"
         "  --fps <n>           video frame rate (default 25)\n"
         "  --log-level <n>     pjsua log level 0..6 (default 4)\n"
+        "  --listen            stay up and answer inbound calls, do not dial\n"
         "  --help\n";
 }
 
@@ -62,6 +63,7 @@ int main(int argc, char* argv[]) {
     unisip::AppConfig cfg;
 
     std::string pcm_in, pcm_out, yuv_in, yuv_out;
+    bool listen_only = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -107,6 +109,8 @@ int main(int argc, char* argv[]) {
             nextUint(&cfg.video.fps_num);
         } else if (arg == "--log-level") {
             nextUint(&cfg.log_level);
+        } else if (arg == "--listen") {
+            listen_only = true;
         } else {
             std::cerr << "unknown option: " << arg << "\n";
             printUsage();
@@ -226,23 +230,29 @@ int main(int argc, char* argv[]) {
 
     // ---- dial --------------------------------------------------------------
 
-    if (cfg.sip.dial_uri.empty()) {
-        std::cerr << "no --uri given; nothing to do\n";
+    bool ok = true;
+
+    if (listen_only) {
+        // Inbound mode: stay registered and wait for someone to call us. The
+        // data callbacks installed above already cover whichever call arrives.
+        std::cout << "listening for inbound calls; Ctrl-C to stop\n";
+    } else if (cfg.sip.dial_uri.empty()) {
+        std::cerr << "no --uri given and --listen not set; nothing to do\n";
         client.stop();
         return 2;
-    }
+    } else {
+        try {
+            client.dial();
+        } catch (pj::Error& e) {
+            std::cerr << "dial failed: " << e.info() << "\n";
+            client.stop();
+            return 1;
+        }
 
-    try {
-        client.dial();
-    } catch (pj::Error& e) {
-        std::cerr << "dial failed: " << e.info() << "\n";
-        client.stop();
-        return 1;
+        ok = client.waitForMedia(cfg.sip.call_timeout_sec * 1000);
+        std::cout << (ok ? "media established\n"
+                         : "timeout waiting for media\n");
     }
-
-    const bool ok =
-        client.waitForMedia(cfg.sip.call_timeout_sec * 1000);
-    std::cout << (ok ? "media established\n" : "timeout waiting for media\n");
 
     while (!g_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));

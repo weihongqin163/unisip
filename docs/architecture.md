@@ -419,3 +419,134 @@ unisip --uri sip:peer@127.0.0.1:6500 --local-port 5095 \
 
 > 在 Linux 上跑对端时去掉 `--null-audio` 或改用 `--playback-dev`/`--capture-dev`
 > 指向 `/dev/null` 之类；`--auto-loop` 是关键开关。
+
+---
+
+### 10.9 Linux 部署：`config_site.h` 被 configure 抢先建空（视频又变空壳）
+
+移植到 Ubuntu 24.04 时，**同样的源码、同样的脚本，视频又变成 0 符号**：
+
+```
+libpjmedia-videodev-x86_64-unknown-linux-gnu.a  9028 bytes, 0 T symbols
+```
+
+原因不是脚本忘了写，而是**写入顺序被 `configure` 打乱**。`pjproject` 的
+`configure` 在找不到 `config_site.h` 时会**主动创建一个空文件**。而构建脚本
+当时的判断是：
+
+```sh
+if ! grep -q "UNISIP_CONFIG_SITE_H" "$SITE" 2>/dev/null; then
+    # 写配置
+fi
+```
+
+空文件让 `grep -q` 返回失败，看似会写入 —— 但只要 `configure` 在脚本写完之后
+再跑一次（重跑、或失败重试），空文件就在，`grep` 在空文件上失败**和**在
+「没有标记的正确文件」上失败长得一模一样，这个判断无法区分两种状态。
+
+修法：**不再判断，直接覆盖**。配置内容抽到 `tools/config_site.h.template`，
+脚本无脑 `cp` 并立即校验：
+
+```sh
+cp "$TEMPLATES/config_site.h.template" "$SITE"
+if ! grep -q "PJMEDIA_HAS_VIDEO 1" "$SITE"; then
+    echo "error: does not enable PJMEDIA_HAS_VIDEO" >&2; exit 1
+fi
+```
+
+顺带消掉了另一类隐患：以前模板内容在脚本里以 heredoc 内嵌了一份，
+`tools/` 下又有一份，两份会漂移。现在只有一份真源。
+
+### 10.10 V4L2 默认必须关掉（`libv4l2.h` 找不到）
+
+`config_site.h` 里按「Linux 就该开 V4L2」的思路写了：
+
+```c
+#if defined(__linux__)
+#   define PJMEDIA_VIDEO_DEV_HAS_V4L2 1
+#endif
+```
+
+编译直接失败：
+
+```
+../src/pjmedia-videodev/v4l2_dev.c:31:10: fatal error: libv4l2.h: 没有那个文件或目录
+```
+
+需要 `libv4l-dev` 才能编。但 unisip **根本不需要真实摄像头** —— 视频从我们
+自己的设备工厂进，往我们自己的渲染设备出，部署目标是无声卡无摄像头的服务器。
+为一个用不到的后端引入编译依赖是纯负担。
+
+现在 `config_site.h.template` 里这段被 `#if 0` 包住，并写清了理由。真要从
+`/dev/video*` 读帧时，自行打开即可。
+
+### 10.11 CMake 的库名 glob 会静默连错库（最隐蔽的一个）
+
+`find_pj_lib()` 原本这样找库：
+
+```cmake
+file(GLOB _found ".../lib/${basename}-*.a")
+```
+
+`basename` 是 `libpjmedia` 时，`libpjmedia-*.a` 同时匹配到：
+
+- `libpjmedia-x86_64-unknown-linux-gnu.a`      ← 想要的
+- `libpjmedia-audiodev-...a`
+- `libpjmedia-videodev-...a`
+- `libpjmedia-codec-...a`
+
+`list(GET _found 0)` 取第一个，**排序结果决定连哪个**。于是：
+
+- 想要 `libpjmedia`，实际连了 `libpjmedia-audiodev`
+- 想要 `libpjsip`，实际连了 `libpjsip-simple`
+- 想要 `libpj`，实际连了 `libpjlib-util`
+
+表现是**一大堆看似无关的 undefined reference**：
+
+```
+undefined reference to `pjmedia_format_init_video'
+undefined reference to `pjsip_param_clone'
+undefined reference to `pjsip_rx_data_get_info'
+```
+
+`pjmedia_format_init_video` 明明在库里有（`nm` 能查到 5 处），却链接失败 ——
+因为**那个库压根没上链接行**。
+
+修法：先按已知 triple 精确拼路径，再退化为「排除其它库名前缀」的过滤，
+绝不靠排序猜。
+
+> 教训：链接错误不一定是「缺库」，也可能是「连错库」。用
+> `grep 'libXXX-' build/CMakeFiles/unisip.dir/link.txt` 确认实际连的到底是哪一个。
+
+### 10.12 文件系统异常导致 `[ -f ]` 判定失真
+
+在 10.200.0.85 上出现过极不寻常的现象：
+
+```sh
+$ ls -la /path/pjproject/aconfigure     # 正常，365868 字节
+$ [ -f /path/pjproject/aconfigure ]     # 失败
+$ ls /path/pjproject/aconfigure         # "没有那个文件或目录"
+$ ls /path/pjproject                    # 列表里明明有 aconfigure
+```
+
+**同一个目录里，只有 `aconfigure` 这一个条目无法用绝对路径访问**，其它文件
+（`aconfigure.ac`、`build.mak.in`、`pjlib`）全部正常。重建该文件（`cp` 出新
+inode）后立刻恢复。
+
+不深究内核层原因（疑似目录项损坏），工程上的处理是**不把可用性押在单个文件上**：
+
+```sh
+if ! ls "$PJDIR/aconfigure.ac" >/dev/null 2>&1 ||
+   ! ls "$PJDIR/build.mak.in"  >/dev/null 2>&1; then
+```
+
+同一类问题还导致 `nm ... | grep -q SYMBOL` 在符号**存在**时返回失败，构建末尾
+误报 `pjmedia_format_init_video missing`。改成计数比较：
+
+```sh
+FMT_SYMS=$(nm -g ... | grep -c pjmedia_format_init_video || true)
+if [ "${FMT_SYMS:-0}" -lt 1 ]; then
+```
+
+> 教训：在不明环境上，`grep -q` 的退出码和 `[ -f ]` 的结果都可能不可靠。
+> 校验逻辑要么多路冗余，要么用计数/输出比较这类「有内容可核对」的方式。
