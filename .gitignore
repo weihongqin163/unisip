@@ -43,3 +43,5 @@ third_party/pjproject/
 .idea/
 *.swp
 *~
+# local copies of meeting capture assets (reproducible from the remote host)
+downloads/
