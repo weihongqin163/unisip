@@ -948,3 +948,31 @@ level 表因此统一成 `64 00 <level>`（profile_idc 0x64 = High，约束位 0
 （`mb > max_fs`）不成立，直接按 1280x720 编码。实测不带该开关也是
 `Encoding channel created 1280x720`。这个开关现在只在"要发的尺寸超过协商到的
 level"时才需要，例如向一个只答 level 3.1 的网关发 1080p。
+
+### 10.24 发送分辨率可以自己定，码率不行
+
+发送侧现在完全由我们决定，但只有分辨率/帧率/profile 是我们说了算，码率不是。
+
+**能控制**：`VidCodecParam::encFmt` 里的宽高和帧率。实测三档都成立：
+
+| `--tx-resolution` | 编码器实际输出 | 需要 `--force-tx-resolution` |
+|---|---|---|
+| 640p | 640x360 | 不需要 |
+| 720p | 1280x720 | 不需要（3600 = level 3.1 的 max-fs） |
+| 1080p | 1920x1080 | **需要**（8160 > 3600，对端只答 3.1） |
+
+**不能控制**：码率。网关在 answer 里给 `b=TIAS:256000`，pjmedia 会拿它覆盖我们的
+编码目标（`vid_stream_info.c`）：
+
+```c
+if (!enc_vfd->avg_bps || enc_vfd->avg_bps > bandw)
+    enc_vfd->avg_bps = bandw * 3 / 4;      /* 256k -> 192k */
+if (!enc_vfd->max_bps || enc_vfd->max_bps > bandw)
+    enc_vfd->max_bps = bandw;              /* 256k */
+```
+
+所以即使设了更高的目标码率也会被压回来。实测量到 720p 发送约 226 kbps，正好在
+256 kbps 的上限附近、高于 192 kbps 的目标值。
+
+这也意味着：**1080p 在 256 kbps 预算下会比 720p 更糊**。能发不等于更好看，码率不
+够时提分辨率只会摊薄每个像素的比特。
