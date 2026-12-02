@@ -897,65 +897,48 @@ video RX first frame: 608256 bytes                                 <- 实际收�
 是 pjsua2 在挂断后查询已终止呼叫的自打印，发生在 `PJSUA state changed:
 CLOSING` 之前，之后正常销毁，不影响退出。
 
-### 10.22 为什么收到的是 704x576 而不是 720p
+### 10.22 接收分辨率取决于我们声明的 H.264 level（结论修正）
 
-`--rx-resolution 720p` 是**上限**，不是"请对方发 720p"。真实网关那一路就是
-704x576，低于上限，所以按"只缩不放"原样收。这不是 bug，而是三个事实叠在一起：
+最初收到 704x576，我先判断成"网关只配了 4CIF 档位"。这个结论是**错的**，真正的原因
+在我们自己的 offer 里。
 
-**1. SDP 里没有任何字段能要求对方发多大。** 视频分辨率不在 `m=video`/`rtpmap`
-里协商。唯一的机制是 `a=imageattr`（RFC 6236），但 pjproject 2.15.1 完全不实现它：
+`--rx-resolution` 只做本地封顶并不够。SDP 里能表达"我能收多大"的只有 H.264 的
+`profile-level-id` / `max-fs`，而 pjproject 把 `42e01e`（Baseline，level 3.0，
+max-fs 1620）写死在 ffmpeg 编解码器的默认参数里（`ffmpeg_vid_codecs.c:302`），
+我们从来没改过它。于是每次 offer 都在告诉网关："我最多只能收 1620 个宏块"。
+网关很配合——按这个档位发 4CIF。
 
-```
-grep -rn 'imageattr' third_party/pjproject/pjmedia/src/ third_party/pjproject/pjsip/src/
-（无任何结果）
-```
+证据链：
 
-网关也没发 imageattr。所以双方都没有"我要收 1280x720"这个表达能力。
+| 观察 | 说明 |
+|---|---|
+| offer 恒为 `42e01e` | 默认参数，未随 `--rx-resolution` 变化 |
+| answer 为 `42801e` / `428016`，且带 `max-fs=1584` | 1584 正好是 704x576 的宏块数，即"照你给的档位发" |
+| offer 改成 `42e01f`（3.1）后 | answer 变 `42801f`，**接收帧立刻变成 1280x720** |
+| `--rx-resolution 1080p` 声明 `640028`（4.0）后 | 网关仍只答 `64001f`（3.1）并发 720p |
 
-**2. 网关自己的编码器就配在 4CIF 上限。** 它 answer 里的视频段：
+同一个网关、同一个会议，唯一变量是我们声明的 level，结果就从 4CIF 变成 720p。
+最后一行同时说明 **720p 是网关的上限**，与真实硬件设备入会显示 "720HP" 一致。
 
-```
-m=video 30156 RTP/AVP 100
-b=TIAS:256000
-a=fmtp:100 profile-level-id=42801e; packetization-mode=1
-a=rtcp-fb:* nack pli
-```
+因此 `--rx-resolution` 现在有两个作用：本地缩放的上限，以及对外声明的 H.264 档位
+（`h264_level_for()` 按 w/h/fps 取最小够用的 level）。想收多大的画面，就得先声明
+自己收得下多大。
 
-`42801e` = level 3.0，max-fs 1620。而 704x576 = 44x36 = **1584 宏块**，正好是
-level 3.0 下 4:3 能塞进去的最大整数宏块（1607 就是上限 1620 附近）。也就是说
-**它发的就是自己档位允许的最大画面**，再大就得改它的视频配置。
+### 10.23 用 High Profile，而不是 Baseline
 
-旁证：它把带宽也钉死了 `b=TIAS:256000`（256 kbps），我们实测收到
-205 kbps —— 正好在这个上限之下。720p 塞进 256 kbps 也不现实。
+`42e01e` 里的 `42` 是 Baseline profile。真实设备入同一个会议显示 "720HP"，也就是
+High profile（`64`）。网关会镜像我们声明的 profile，而 pjmedia 又会拿远端 fmtp
+里的 profile_idc 去设置自己的编码器（`ffmpeg_vid_codecs.c:527`，遇到 baseline 就
+显式切 `profile=baseline`）。所以：
 
-**3. 我们不放大。** 这是先前定下的语义：小于上限的原样收，超过上限的才缩。
-要把 704x576 变成 1280x720 只能靠插值补点，画面不会变清楚，所以不做。
+- offer `42e01f`（Baseline 3.1）→ answer `42801f` → 双方都退到 Baseline，同码率下
+  画质明显更差
+- offer `64001f`（High 3.1）→ answer `64001f` → 编码器保持 High
 
-因此想真正收到 720p，只有一条路：让对端（会议网关/主持人）把视频档位调到
-720p/level 3.1 以上并放开带宽。我们这边加什么参数都不会让它改变发送分辨率。
+level 表因此统一成 `64 00 <level>`（profile_idc 0x64 = High，约束位 0x00）。实测：
+双向 720p、High profile、`Encoding channel created 1280x720`、接收 1008 帧
+1280x720。
 
-**直接证据**：早前一次 answer（`/tmp/j.log`）把参数写全了：
-
-```
-m=video 30114 RTP/AVP 100
-b=TIAS:256000
-a=rtpmap:100 H264/90000
-a=fmtp:100 profile-level-id=428016; packetization-mode=1; max-mbps=39600; max-fs=1584
-```
-
-三个数字互相咬合，正好把画面钉死在 4CIF：
-
-| 声明 | 数值 | 换算 |
-|---|---|---|
-| `max-fs=1584` | 1584 宏块 | 704x576 = 44x36 = 1584，完全相等 |
-| `max-mbps=39600` | 39600 宏块/秒 | ÷25fps = 1584 宏块/帧，还是 704x576 |
-| `b=TIAS:256000` | 256 kbps | 实测收到 205 kbps，正好在下面 |
-
-也就是说这个网关的视频档位就是按 **704x576@25 / 256 kbps** 配置的。另几次 answer
-只写了 `profile-level-id=42801e`（level 3.0，隐含 max-fs 1620），没有显式 max-fs
-和 max-mbps，但 1620 同样容不下 720p 的 3600 宏块，仍然只够 4CIF。
-
-注意这里的表述边界：**fmtp 是声明，不是强制**。同一个网关在声明 level 3.0 的同时
-接受了我方 720p 的码流（`--force-tx-resolution`，连接保持了 55 秒，期间还在正常
-向我们发视频，没有 BYE、没有报错），说明它声明的 level 偏保守、实际能力更高。
-但它**发送**侧配成 4CIF 是既成事实，与它声明的档位和 256 kbps 带宽预算一致。
+一个坑：**不要手工往 fmtp 里塞 `packetization-mode`**。pjmedia 自己会写这一项，
+重复添加会生成畸形行 `packetization-mode=1;packetization-mode=1`。现在只替换
+`profile-level-id`。

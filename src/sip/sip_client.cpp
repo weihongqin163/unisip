@@ -449,6 +449,63 @@ void SipClient::applyCodecPreferences() {
     }
 }
 
+
+namespace {
+
+// Our SDP offer used to advertise the ffmpeg H.264 default, profile-level-id
+// 42e01e (level 3.0, max-fs 1620), no matter what we could actually receive.
+// A gateway reads that as "this peer handles at most 1620 macroblocks" and
+// answers accordingly: the one at 47.94.100.64 replies with max-fs=1584 and
+// sends 704x576, while a hardware endpoint that offers a higher level gets
+// 720p from the same gateway. So the declared level, not the gateway, was what
+// capped our inbound resolution.
+struct H264Level {
+    unsigned max_fs;
+    unsigned max_mbps;
+    const char* id;  // profile-level-id, baseline profile
+};
+
+// profile_idc 0x64 = High, constraint flags 0x00. Baseline (0x42) is what
+// pjproject defaults to, and it costs real quality at the bitrates these
+// gateways run at -- a hardware endpoint joining the same meeting reports
+// "720HP", i.e. High profile. The answer mirrors whatever we offer, so offering
+// High is what gets us a High-profile stream in both directions.
+const H264Level kH264Levels[] = {
+    {510, 10800, "640015"},    // 2.1
+    {1620, 39600, "640016"},   // 2.2
+    {3600, 108000, "64001f"},  // 3.1
+    {5120, 216000, "640020"},  // 3.2
+    {8192, 245760, "640028"},  // 4.0
+    {8704, 522240, "64002a"},  // 4.2
+};
+
+// Smallest level that can carry w x h at the given frame rate.
+const char* h264_level_for(unsigned w, unsigned h, unsigned fps) {
+    const unsigned mb = ((w + 15) / 16) * ((h + 15) / 16);
+    const unsigned mbps = mb * (fps ? fps : 25);
+    for (const H264Level& l : kH264Levels) {
+        if (mb <= l.max_fs && mbps <= l.max_mbps) return l.id;
+    }
+    return "64002a";
+}
+
+// Replace (or add) an fmtp parameter in a pjsua2 CodecFmtpVector.
+void setFmtp(pj::CodecFmtpVector& v, const std::string& name,
+             const std::string& value) {
+    for (pj::CodecFmtp& f : v) {
+        if (f.name == name) {
+            f.val = value;
+            return;
+        }
+    }
+    pj::CodecFmtp f;
+    f.name = name;
+    f.val = value;
+    v.push_back(f);
+}
+
+}  // namespace
+
 void SipClient::applyVideoFormat() {
     if (video_codec_id_.empty()) {
         logInfo("warning: no video codec selected; cannot set encoder format");
@@ -469,6 +526,23 @@ void SipClient::applyVideoFormat() {
         param.encFmt.height = cfg_.video.height;
         param.encFmt.fpsNum = static_cast<int>(cfg_.video.fps_num);
         param.encFmt.fpsDenum = static_cast<int>(cfg_.video.fps_denum);
+
+        // Advertise a level that matches the resolution we accept, so the peer
+        // is willing to send it. Without this we keep announcing level 3.0 and
+        // get 4CIF back however large --rx-resolution is.
+        const char* level = h264_level_for(cfg_.video.rx_width,
+                                           cfg_.video.rx_height,
+                                           cfg_.video.fps_num);
+        // Only the level is replaced here. pjmedia writes packetization-mode
+        // itself, and adding a second copy produced a malformed
+        // "packetization-mode=1;packetization-mode=1" fmtp line.
+        for (pj::CodecFmtpVector* v : {&param.encFmtp, &param.decFmtp}) {
+            setFmtp(*v, "profile-level-id", level);
+        }
+        logInfo(std::string("video offer advertises H.264 profile-level-id ") +
+                level + " for a " + std::to_string(cfg_.video.rx_width) + "x" +
+                std::to_string(cfg_.video.rx_height) + " receive cap");
+
         ep_.setVideoCodecParam(video_codec_id_, param);
 
         logInfo("video encoder set to " + std::to_string(cfg_.video.width) + "x" +
