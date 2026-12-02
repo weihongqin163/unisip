@@ -116,9 +116,22 @@ foreach(_base
     list(APPEND PJ_LIBS "${_lib}")
 endforeach()
 
+# Bundled third-party codecs and support libraries.
+#
+# These are OPTIONAL: pjproject only produces the ones its configure enabled.
+# Building with --disable-libwebrtc (which tools/build_pjproject.sh does, since
+# a mixer bridge needs no AEC) means libwebrtc is never created at all, and
+# requiring it made a fresh clone fail to configure with
+#   pjproject library 'libwebrtc' not found
+# even though the build was perfectly correct. Probe, and skip what is absent.
 foreach(_base srtp resample gsmcodec speex ilbccodec g7221codec yuv webrtc)
-    find_pj_lib(_lib "third_party" "lib${_base}")
-    list(APPEND PJ_LIBS "${_lib}")
+    file(GLOB _cand "${PJPROJECT_ROOT}/third_party/lib/lib${_base}-*.a")
+    if(_cand)
+        find_pj_lib(_lib "third_party" "lib${_base}")
+        list(APPEND PJ_LIBS "${_lib}")
+    else()
+        message(STATUS "pjproject: lib${_base} not built, skipping")
+    endif()
 endforeach()
 
 set(PJ_INCLUDE_DIRS

@@ -550,3 +550,40 @@ if [ "${FMT_SYMS:-0}" -lt 1 ]; then
 
 > 教训：在不明环境上，`grep -q` 的退出码和 `[ -f ]` 的结果都可能不可靠。
 > 校验逻辑要么多路冗余，要么用计数/输出比较这类「有内容可核对」的方式。
+
+### 10.13 全新 clone 才暴露：`libwebrtc` 被无条件依赖
+
+上面所有验证都是在一个「已经成功构建过」的目录里做的，因此掩盖了一个问题：
+**全新 clone 直接 `cmake` 会失败**。
+
+```
+CMake Error at CMakeLists.txt:92 (message):
+  pjproject library 'libwebrtc' not found under
+  .../third_party/pjproject/third_party/lib.  Build pjproject first.
+```
+
+但 pjproject **构建完全正常**。真正的原因是：`tools/build_pjproject.sh` 用
+`--disable-libwebrtc`（混音桥不需要回声消除），所以 pjproject **根本不会生成**
+`libwebrtc-*.a`；而 `CMakeLists.txt` 里那张第三方库清单是无条件遍历的：
+
+```cmake
+foreach(_base srtp resample gsmcodec speex ilbccodec g7221codec yuv webrtc)
+    find_pj_lib(_lib "third_party" "lib${_base}")   # 找不到就 FATAL_ERROR
+```
+
+旧目录之所以能过，是因为那是我在 macOS 上编的另一套产物，`libwebrtc` 恰好在。
+
+修法：先探测再决定，缺失就跳过并打印一行说明。
+
+```cmake
+file(GLOB _cand ".../third_party/lib/lib${_base}-*.a")
+if(_cand)
+    find_pj_lib(...)
+else()
+    message(STATUS "pjproject: lib${_base} not built, skipping")
+endif()
+```
+
+> 教训：**验证必须在全新 clone 上做**。增量构建的旧目录会保留历史产物，
+> 把「依赖了不该存在的东西」这类问题全部藏起来。这一条比它看起来重要得多 ——
+> 前 12 条坑都在旧目录里被发现，唯独这条只有干净 clone 才现形。
