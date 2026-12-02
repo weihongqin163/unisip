@@ -1,0 +1,51 @@
+--- a/pjmedia/src/pjmedia/vid_codec_util.c
++++ b/pjmedia/src/pjmedia/vid_codec_util.c
+@@ -17,6 +17,7 @@
+  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA 
+  */
+ #include <pjmedia/vid_codec_util.h>
++#include <stdlib.h>
+ #include <pjmedia/errno.h>
+ #include <pjmedia/stream_common.h>
+ #include <pjlib-util/base64.h>
+@@ -377,6 +378,23 @@
+ }
+ 
+ 
++/* unisip: process-wide switch for the H.264 level downscale below.
++ * Read from the environment so no new public API is needed. */
++static pj_bool_t pj_get_enable_h264_level_override(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        const char *v = getenv("UNISIP_IGNORE_H264_LEVEL");
++        cached = (v && v[0] == '1') ? 1 : 0;
++        if (cached) {
++            PJ_LOG(3, ("vid_codec_util.c",
++                       "unisip: ignoring the remote H.264 level limit; the "
++                       "encoder keeps the requested resolution"));
++        }
++    }
++    return cached ? PJ_TRUE : PJ_FALSE;
++}
++
+ /* H264 fmtp parser */
+ PJ_DEF(pj_status_t) pjmedia_vid_codec_h264_parse_fmtp(
+                                     const pjmedia_codec_fmtp *fmtp,
+@@ -702,7 +720,15 @@
+             /* Scale down the resolution if it exceeds profile spec */
+             mb = CALC_H264_MB_NUM(vfd->size);
+             mbps = CALC_H264_MBPS(vfd->size, vfd->fps);
+-            if (mb > fmtp.max_fs || mbps > fmtp.max_mbps) {
++            /* unisip: let the application opt out of this downscale. Some SIP
++             * gateways advertise a conservative level (this one says 3.0,
++             * max-fs 1620) yet decode 720p fine, so obeying it costs real
++             * quality. Off by default; enabled with UNISIP_IGNORE_H264_LEVEL=1
++             * (see --force-tx-resolution). */
++            if (pj_get_enable_h264_level_override() ||
++                (mb <= fmtp.max_fs && mbps <= fmtp.max_mbps)) {
++                /* keep the requested resolution */
++            } else {
+                 pjmedia_ratio r;
+                 r.num = vfd->size.w;
+                 r.denum = vfd->size.h;

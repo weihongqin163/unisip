@@ -63,6 +63,37 @@ if ! ls "$PJDIR/aconfigure.ac" >/dev/null 2>&1 ||
 fi
 
 # ---------------------------------------------------------------------------
+# 0. local patches - applied to the pristine source before anything is built.
+# ---------------------------------------------------------------------------
+# pjmedia downscales our encoder to the H.264 level declared in the *remote* SDP
+# (pjmedia_vid_codec_h264_apply_fmtp). Gateways often advertise a conservative
+# level -- 47.94.100.64 says 3.0, max-fs 1620 -- while decoding 720p fine, so we
+# carry a patch that makes that downscale optional. The build script applies it
+# itself, because it is the only thing standing between a fresh checkout and a
+# working build: a hand edit inside third_party/pjproject would silently vanish
+# on the next clone.
+PATCHES="$(cd "$(dirname "$0")/.." && pwd)/patches/pjproject"
+if [ -d "$PATCHES" ]; then
+    for p in "$PATCHES"/*.patch; do
+        [ -f "$p" ] || continue
+        name="$(basename "$p")"
+        if git -C "$PJDIR" apply --reverse --check "$p" >/dev/null 2>&1; then
+            echo "==> $name already applied"
+        elif git -C "$PJDIR" apply --check "$p" >/dev/null 2>&1; then
+            echo "==> applying $name"
+            git -C "$PJDIR" apply "$p"
+        elif patch -d "$PJDIR" -p1 --forward --dry-run <"$p" >/dev/null 2>&1; then
+            echo "==> applying $name (patch -p1, not a git checkout)"
+            patch -d "$PJDIR" -p1 --forward <"$p"
+        else
+            echo "error: $name does not apply cleanly to $PJDIR" >&2
+            echo "       the checkout is dirty, or was hand-edited" >&2
+            exit 1
+        fi
+    done
+fi
+
+# ---------------------------------------------------------------------------
 # 1. config_site.h - enables video. Without this PJMEDIA_HAS_VIDEO stays 0 and
 #    every video device object compiles to an empty stub.
 # ---------------------------------------------------------------------------

@@ -827,6 +827,24 @@ if (mb > fmtp.max_fs || mbps > fmtp.max_mbps) {
 max-fs=1620），所以 720p（3600）被降到 **768x432**，1080p 同样会被降。这与我们
 自己的 offer 无关，改 `encFmt` 也没用。
 
-要突破这个限制只能改 pjmedia（跳过降分辨率的那段），属于修改第三方源码，需要
-让 `tools/build_pjproject.sh` 能重复应用补丁 —— 目前脚本每次重新 clone，手改会
-被冲掉。**此问题尚未修复，等待确认是否打补丁。**
+突破办法是给 pjmedia 打补丁：`patches/pjproject/0001-skip-h264-level-downscale.patch`
+把那段降分辨率改成可开关，开关通过环境变量 `UNISIP_IGNORE_H264_LEVEL=1` 传入，
+命令行对应 `--force-tx-resolution`。补丁默认不生效，不设变量时行为和原版完全一致。
+
+补丁由 `tools/build_pjproject.sh` 在构建前自动应用（`git apply`，失败则回退
+`patch -p1`，已打过则跳过）。这一步必须放在脚本里：pjproject 目录是 gitignore 的，
+手工改 `third_party/pjproject` 在下一次 clone 时会无声消失。
+
+实测（`--force-tx-resolution`，真实网关）：
+
+```
+--tx-resolution 720p  -> Encoding channel created 1280x720  I420->H264 25/1(~25)fps
+--tx-resolution 1080p -> Encoding channel created 1920x1080 I420->H264 25/1(~25)fps
+```
+
+720p 连跑 55 秒稳定（tx 4229 pkt，rx 461 pkt，无报错），1080p 连跑 32 秒稳定
+（tx 12795 pkt / 223 KB，rx 2052 pkt / 1490 KB）。说明这个网关虽然宣告 level 3.0，
+实际能接受 720p 和 1080p 的码流。
+
+**注意**：这个开关是"信任对端能解"，不是保证。如果换成真的只支持 level 3.0 的
+对端，强制高分辨率会导致它解码失败或直接丢帧，此时不加开关即可回到保守行为。

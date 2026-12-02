@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -49,6 +50,11 @@ void printUsage() {
         "                      (default g7221,g722,opus; lower ones are fallbacks)\n"
         "  --video-codec <ids> preferred video codecs (default H264)\n"
         "  --tx-resolution <r> size we send: 720p | 1080p | 640p (default 720p)\n"
+        "  --force-tx-resolution\n"
+        "                      send the requested size even when the peer's SDP\n"
+        "                      declares a lower H.264 level. Some gateways advertise\n"
+        "                      level 3.0 yet decode 720p/1080p fine; pjmedia otherwise\n"
+        "                      downscales us to fit their declared level.\n"
         "  --rx-resolution <r> upper bound on what we receive: 720p | 1080p | 640p\n"
         "                      (default 720p; smaller sources are not upscaled)\n"
         "  --codec-fallback    keep non-preferred codecs enabled at low priority\n"
@@ -75,6 +81,7 @@ int main(int argc, char* argv[]) {
     bool listen_only = false;
     // Track explicit numeric sizes so --tx-resolution does not silently
     // override an exact --width/--height request.
+    bool force_tx_resolution = false;
     bool width_given = false;
     bool height_given = false;
 
@@ -132,6 +139,8 @@ int main(int argc, char* argv[]) {
             next(&cfg.video.tx_resolution);
         } else if (arg == "--rx-resolution") {
             next(&cfg.video.rx_resolution);
+        } else if (arg == "--force-tx-resolution") {
+            force_tx_resolution = true;
         } else if (arg == "--no-codec-fallback") {
             cfg.audio.fallback_allowed = false;
             cfg.video.fallback_allowed = false;
@@ -173,6 +182,13 @@ int main(int argc, char* argv[]) {
         }
         cfg.video.rx_width = rw;
         cfg.video.rx_height = rh;
+    }
+
+    // pjmedia's H.264 level clamp reads this once, on first use.
+    if (force_tx_resolution) {
+        setenv("UNISIP_IGNORE_H264_LEVEL", "1", 1);
+        std::cout << "forcing the requested H.264 resolution, ignoring the peer's "
+                     "declared level\n";
     }
 
     unisip::SipClient client(cfg);
