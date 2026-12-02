@@ -32,7 +32,9 @@ struct AudioConfig {
     // same media type is disabled unless fallback_allowed is set. This is what
     // "restrict the audio we send/receive" means in practice: the SDP offer
     // then advertises only these codecs.
-    std::string preferred_codecs = "G722";
+    // G.722.1 first, then G.722, then opus. SIP negotiates one codec per
+    // stream, so this single list governs both directions.
+    std::string preferred_codecs = "g7221,g722,opus";
 
     // false (default): disable every other audio codec, so the offer contains
     //                  only preferred_codecs. A peer that supports none of them
@@ -40,7 +42,7 @@ struct AudioConfig {
     // true:            keep the others enabled at a lower priority, so the call
     //                  still succeeds but the preferred codec wins whenever the
     //                  peer also supports it.
-    bool fallback_allowed = false;
+    bool fallback_allowed = true;
 
     // Bytes in one frame as seen by the conference bridge.
     unsigned frame_bytes() const {
@@ -57,17 +59,40 @@ struct AudioConfig {
 // ---------------------------------------------------------------------------
 // Video parameters.
 // ---------------------------------------------------------------------------
+// Named resolutions exposed on the command line. 640p is 640x360 so that all
+// three entries keep 16:9, matching what conferencing endpoints typically send.
+inline bool resolution_from_name(const std::string& name,
+                                 unsigned& w, unsigned& h) {
+    if (name == "720p")  { w = 1280; h = 720;  return true; }
+    if (name == "1080p") { w = 1920; h = 1080; return true; }
+    if (name == "640p")  { w = 640;  h = 360;  return true; }
+    return false;
+}
+
 struct VideoConfig {
+    // Names as given on the command line (--tx-resolution / --rx-resolution),
+    // kept for logging; the effective numbers live in width/height below.
+    std::string tx_resolution = "720p";
+    std::string rx_resolution = "720p";
+
+    // Sending size. This is the size the H.264 encoder produces, NOT just the
+    // capture device size -- pjmedia scales capture frames to the codec param's
+    // enc_fmt, which defaults to 720x480@15 and would otherwise ignore us.
+    // See docs/architecture.md section 10.19.
     unsigned width = 1280;
     unsigned height = 720;
+
+    // Receiving cap: incoming video larger than this is scaled down, smaller is
+    // passed through untouched (never upscaled).
+    unsigned rx_width = 1280;
+    unsigned rx_height = 720;
+
     unsigned fps_num = 25;
     unsigned fps_denum = 1;
 
-    // Same semantics as AudioConfig::preferred_codecs. Note that some gateways
-    // advertise an H.264 level below what our resolution needs (e.g.
-    // max-fs=1584 at 720p); see docs/architecture.md section 10.15.
+    // Same semantics as AudioConfig::preferred_codecs.
     std::string preferred_codecs = "H264";
-    bool fallback_allowed = false;
+    bool fallback_allowed = true;
 
     // Size in bytes of one I420 frame.
     unsigned i420_bytes() const {

@@ -182,6 +182,7 @@ void SipClient::start() {
     // Restrict/prefer codecs before any account or call exists, so the very
     // first SDP offer already reflects the preference.
     applyCodecPreferences();
+    applyVideoFormat();
 
     // 3. Register our video device factory.
     //
@@ -294,17 +295,25 @@ std::vector<std::string> splitCodecList(const std::string& csv) {
     return out;
 }
 
-// Codec IDs look like "G722/8000/1" or "H264/90000/1". The user names them
-// "g722" / "h264", so compare only the encoding-name part, case-insensitively.
-bool codecIdMatches(const std::string& codec_id, const std::string& wanted) {
-    const std::string name = codec_id.substr(0, codec_id.find('/'));
-    if (name.size() != wanted.size()) return false;
-    for (std::size_t i = 0; i < name.size(); ++i) {
-        const char a = static_cast<char>(std::tolower(name[i]));
-        const char b = static_cast<char>(std::tolower(wanted[i]));
-        if (a != b) return false;
+// Normalise an encoding name for comparison: lowercase, and drop the '.' and
+// '_' separators so that "G.722.1", "g722.1" and "G7221" all compare equal.
+// pjmedia's own encoding name for G.722.1 is "G7221" (see CODEC_TAG in
+// pjmedia-codec/g7221.c), while users naturally write "g722.1".
+std::string normalize_codec_name(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (char c : in) {
+        if (c == '.' || c == '_' || c == '-' || c == ' ') continue;
+        out.push_back(static_cast<char>(std::tolower(c)));
     }
-    return true;
+    return out;
+}
+
+// Codec IDs look like "G7221/16000/1" or "H264/100". Compare only the
+// encoding-name part, normalised.
+bool codecIdMatches(const std::string& codec_id, const std::string& wanted) {
+    return normalize_codec_name(codec_id.substr(0, codec_id.find('/'))) ==
+           normalize_codec_name(wanted);
 }
 
 constexpr pj_uint8_t kTopPriority = 255;
@@ -339,37 +348,50 @@ void SipClient::applyCodecPreferences() {
     if (!audio_pref.empty()) {
         try {
             pj::CodecInfoVector2 codecs = ep_.codecEnum2();
-            std::vector<bool> claimed(codecs.size(), false);
+            logInfo("audio codecs available: " + allCodecIds(codecs));
 
-            // Assign descending priorities to the preferred list.
-            pj_uint8_t prio = kTopPriority;
+            // Rank by encoding name rather than by list position, because the
+            // codec manager enumerates some entries more than once (G7221/16000/1
+            // twice and G7221/32000/1 three times were observed). Ranking by
+            // name gives every duplicate the same priority instead of letting
+            // them consume consecutive priority slots.
+            std::map<std::string, int> rank;
+            for (std::size_t i = 0; i < audio_pref.size(); ++i) {
+                rank.emplace(normalize_codec_name(audio_pref[i]), static_cast<int>(i));
+            }
+
+            std::string applied;
+            for (std::size_t i = 0; i < codecs.size(); ++i) {
+                const std::string& id = codecs[i].codecId;
+                const std::string name = normalize_codec_name(id.substr(0, id.find('/')));
+                pj_uint8_t prio;
+                auto it = rank.find(name);
+                if (it != rank.end()) {
+                    prio = static_cast<pj_uint8_t>(
+                        kTopPriority - std::min<int>(it->second, 50));
+                } else if (isTelephoneEvent(id)) {
+                    prio = kTelephoneEventPriority;
+                } else {
+                    prio = cfg_.audio.fallback_allowed ? 1 : 0;
+                }
+                ep_.codecSetPriority(id, prio);
+                if (it != rank.end()) {
+                    applied += (applied.empty() ? "" : ", ") + id + "=" +
+                               std::to_string(prio);
+                }
+            }
+            logInfo("audio preference applied: " +
+                    (applied.empty() ? std::string("none") : applied));
+
             for (const std::string& want : audio_pref) {
                 bool found = false;
-                for (std::size_t i = 0; i < codecs.size(); ++i) {
-                    if (claimed[i]) continue;
-                    if (!codecIdMatches(codecs[i].codecId, want)) continue;
-                    ep_.codecSetPriority(codecs[i].codecId, prio);
-                    logInfo("audio codec " + codecs[i].codecId +
-                            " -> priority " + std::to_string(prio));
-                    claimed[i] = true;
-                    found = true;
-                    if (prio > 1) --prio;
+                for (std::size_t i = 0; i < codecs.size() && !found; ++i) {
+                    found = codecIdMatches(codecs[i].codecId, want);
                 }
                 if (!found) {
                     logInfo("warning: requested audio codec '" + want +
-                            "' is not built in; available: " + allCodecIds(codecs));
+                            "' is not built in");
                 }
-            }
-
-            // Everything else: disabled, or demoted to the floor in fallback mode.
-            for (std::size_t i = 0; i < codecs.size(); ++i) {
-                if (claimed[i]) continue;
-                if (isTelephoneEvent(codecs[i].codecId)) {
-                    ep_.codecSetPriority(codecs[i].codecId, kTelephoneEventPriority);
-                    continue;
-                }
-                const pj_uint8_t p = cfg_.audio.fallback_allowed ? 1 : 0;
-                ep_.codecSetPriority(codecs[i].codecId, p);
             }
         } catch (pj::Error& e) {
             logInfo(std::string("audio codec setup failed: ") + e.info());
@@ -404,6 +426,7 @@ void SipClient::applyCodecPreferences() {
 
                 pj_str_t id = pj_str(idbuf);
                 pjmedia_vid_codec_mgr_set_codec_priority(mgr, &id, prio);
+                if (video_codec_id_.empty()) video_codec_id_ = idbuf;
                 logInfo(std::string("video codec ") + idbuf +
                         " -> priority " + std::to_string(prio));
                 claimed[i] = true;
@@ -423,6 +446,45 @@ void SipClient::applyCodecPreferences() {
             pjmedia_vid_codec_mgr_set_codec_priority(
                 mgr, &id, cfg_.video.fallback_allowed ? 1 : 0);
         }
+    }
+}
+
+void SipClient::applyVideoFormat() {
+    if (video_codec_id_.empty()) {
+        logInfo("warning: no video codec selected; cannot set encoder format");
+        return;
+    }
+
+    // The capture device size alone does NOT decide what gets encoded. pjmedia
+    // inserts a converter between the capture port and the encoder, and the
+    // encoder side is driven by the codec parameter's enc_fmt, whose pjproject
+    // default is 720x480@15. Observed before this fix, with --width 1280
+    // --height 720:
+    //     Encoding channel created 720x480 I420->H264 15/1(~15)fps
+    //     Opening device unisip-cam for capture: ... size=720x480
+    // i.e. every "720p" frame was downscaled to 720x480 before encoding.
+    try {
+        pj::VidCodecParam param = ep_.getVideoCodecParam(video_codec_id_);
+        param.encFmt.width = cfg_.video.width;
+        param.encFmt.height = cfg_.video.height;
+        param.encFmt.fpsNum = static_cast<int>(cfg_.video.fps_num);
+        param.encFmt.fpsDenum = static_cast<int>(cfg_.video.fps_denum);
+        ep_.setVideoCodecParam(video_codec_id_, param);
+
+        logInfo("video encoder set to " + std::to_string(cfg_.video.width) + "x" +
+                std::to_string(cfg_.video.height) + "@" +
+                std::to_string(cfg_.video.fps_num) + " on " + video_codec_id_);
+
+        // Read back, because "set accepted" and "set stored" are not the same
+        // thing and the encoder ends up using whatever is stored here.
+        pj::VidCodecParam rb = ep_.getVideoCodecParam(video_codec_id_);
+        logInfo("video param readback: enc=" + std::to_string(rb.encFmt.width) +
+                "x" + std::to_string(rb.encFmt.height) + "@" +
+                std::to_string(rb.encFmt.fpsNum) + " dec=" +
+                std::to_string(rb.decFmt.width) + "x" +
+                std::to_string(rb.decFmt.height));
+    } catch (pj::Error& e) {
+        logInfo("video encoder setup failed: " + e.info());
     }
 }
 
@@ -452,6 +514,10 @@ void SipClient::logStreamStats() {
         const std::string kind = is_video ? "video" : "audio";
         try {
             pj::StreamStat st = call->getStreamStat(i);
+            // NOTE: pjsua2 exposes no stream format here (StreamInfo has no
+            // localFmt/remoteFmt in 2.15.1, and CallMediaInfo has no
+            // videoIncomingWidth). The authoritative log for the encoded size is
+            // pjmedia's own "Encoding channel created WxH ..." at log level 5.
             logInfo("rtp " + kind + " stream " + std::to_string(i) +
                     ": tx=" + std::to_string(st.rtcp.txStat.pkt) + " pkt / " +
                     std::to_string(st.rtcp.txStat.bytes / 1024) + " KB" +

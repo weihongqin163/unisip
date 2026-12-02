@@ -772,3 +772,61 @@ unisip: ../src/pj/timer.c:726: schedule_w_grp_lock_dbg:
 > 相关运维细节：`pkill -x unisip` 发 SIGTERM 会走优雅停机（挂断 + 轮询等待），
 > 期间 UDP 端口仍被占用，紧接着重启会 bind 失败。重启前要么等它退干净，要么
 > 用 `pkill -9`。
+
+### 10.19 编码分辨率由 codec param 决定，不是采集设备
+
+这是本项目里最反直觉的一点，一开始直接踩坑。
+
+改 `--width/--height` 只改了**采集设备**的格式，编码器完全不理它：
+
+```
+Encoding channel created 720x480 I420->H264 15/1(~15)fps   ← 编码器按编解码器默认值
+Opening device unisip-cam for capture: ... size=720x480     ← 我们的 720p 被缩放到这里
+```
+
+`707x480@15` 是 H.264 编解码器参数的默认值。要控制发送分辨率必须改
+`VidCodecParam::encFmt`：
+
+```cpp
+pj::VidCodecParam p = ep_.getVideoCodecParam(video_codec_id_);
+p.encFmt.width = 1280; p.encFmt.height = 720;
+p.encFmt.fpsNum = 25;  p.encFmt.fpsDenum = 1;
+ep_.setVideoCodecParam(video_codec_id_, p);
+```
+
+`pjsua2` 只能通过 `codecEnum2()` 枚举**音频** codec，视频 codec 的 id 要自己从
+`pjmedia_vid_codec_mgr_enum_codecs()` 拿（本项目存到 `video_codec_id_`，实测是
+`H264/100` 这种带 PT 的形式）。
+
+> 踩坑记录：`SipClient` 构造时**拷贝**了 `AppConfig`，而分辨率解析最初放在构造
+> 之后，导致 `--tx-resolution 1080p` 根本没生效。命令行解析必须在构造之前完成。
+
+### 10.20 pjmedia 会按对端声明的 H.264 level 压缩分辨率
+
+即使 `encFmt` 设成 1280x720，实际编码出来的是 768x432。原因在
+`pjmedia/src/pjmedia/vid_codec_util.c:674` 的 `pjmedia_vid_codec_h264_apply_fmtp`：
+
+```c
+mb   = CALC_H264_MB_NUM(vfd->size);
+mbps = CALC_H264_MBPS(vfd->size, vfd->fps);
+if (mb > fmtp.max_fs || mbps > fmtp.max_mbps) {
+    find_highest_res(&fmtp, &vfd->fps, &r, &vfd->size, PJ_FALSE);   /* 降分辨率 */
+}
+```
+
+`fmtp` 来自**远端 SDP 的 profile-level-id**（`param->enc_fmtp`，是远端对我们编码
+方向的要求）。换算关系：
+
+| 目标 | 宏块数 | 需要的 level |
+|---|---|---|
+| 640x360@25 | 920 | ≥ 2.2 |
+| 1280x720@25 | 3600 | ≥ 3.1 |
+| 1920x1080@25 | 8160 | ≥ 4.0 |
+
+真实网关 `47.94.100.64` 在 answer 里给的是 `profile-level-id=42801e`（level 3.0，
+max-fs=1620），所以 720p（3600）被降到 **768x432**，1080p 同样会被降。这与我们
+自己的 offer 无关，改 `encFmt` 也没用。
+
+要突破这个限制只能改 pjmedia（跳过降分辨率的那段），属于修改第三方源码，需要
+让 `tools/build_pjproject.sh` 能重复应用补丁 —— 目前脚本每次重新 clone，手改会
+被冲掉。**此问题尚未修复，等待确认是否打补丁。**

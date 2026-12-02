@@ -99,6 +99,11 @@ private:
 
     VideoConfig video_;
     std::unique_ptr<VideoFrameQueue> tx_queue_;
+    // Scratch buffer for RX cap downscaling, reused to avoid a 3 MB allocation
+    // per frame.
+    std::vector<unsigned char> rx_scaled_;
+    unsigned rx_clamp_src_w_ = 0;
+    unsigned rx_clamp_src_h_ = 0;
     std::vector<unsigned char> last_tx_;
     bool has_last_;
     std::mutex rx_mutex_;

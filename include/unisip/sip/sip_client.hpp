@@ -86,6 +86,15 @@ public:
     // and before the account/call is created.
     void applyCodecPreferences();
 
+    // Push the configured sending size into the H.264 codec parameter. Must run
+    // before the call: it configures the encoder, not just the capture device.
+    void applyVideoFormat();
+
+    // Codec ID of the video codec we selected, e.g. "H264/100". Needed because
+    // getVideoCodecParam() takes the id, and pjsua2 offers no way to enumerate
+    // video codecs.
+    std::string video_codec_id_;
+
     // ---- pj::Account callbacks -------------------------------------------
 
     void onRegState(pj::OnRegStateParam& prm) override;

@@ -78,6 +78,15 @@
  * Audio
  * ------------------------------------------------------------------------- */
 
+/* G.722.1 (Siren7). Off by default in pjproject, and pjsua never calls
+ * pjmedia_codec_g7221_init() itself -- but pjmedia-codec/audio_codecs.c does,
+ * under this macro, so enabling it here is all that is needed for the codec to
+ * show up in the offer.
+ * See docs/architecture.md section 10.16. */
+#ifndef PJMEDIA_HAS_G7221_CODEC
+#   define PJMEDIA_HAS_G7221_CODEC 1
+#endif
+
 /* Use the resampling conference bridge (conference.c), not the switch board.
  * The bridge resamples between ports with different clock rates, which lets us
  * tap at 16 kHz while the meeting negotiates something else.

@@ -1,4 +1,7 @@
 // unisip - headless pjmedia video device factory (see null_vid_dev.hpp).
+#include <cmath>
+#include <algorithm>
+
 #include "unisip/media/null_vid_dev.hpp"
 
 #include <pj/assert.h>
@@ -372,6 +375,82 @@ void NullVidDevHost::setRxCallback(VideoRxCallback cb) {
     rx_cb_ = std::move(cb);
 }
 
+namespace {
+
+// Recover I420 geometry from a byte count. The frame queue carries raw bytes
+// only, and the render port can deliver a size we did not anticipate, so the
+// shape has to be inferred. Known conferencing sizes cover every case we have
+// seen; anything else falls back to the aspect ratio we were configured with.
+bool lookup_i420_dims(std::size_t bytes, unsigned fallback_w, unsigned fallback_h,
+                      unsigned& w, unsigned& h) {
+    static const unsigned known[][2] = {
+        {1920, 1080}, {1600, 900}, {1280, 720}, {1024, 576}, {960, 540},
+        {854, 480},   {800, 448},  {720, 480},  {640, 360},  {640, 480},
+        {480, 270},   {426, 240},  {352, 288},  {320, 240},  {320, 180},
+    };
+    const std::size_t px = bytes * 2 / 3;
+    for (const auto& k : known) {
+        if (static_cast<std::size_t>(k[0]) * k[1] == px) {
+            w = k[0];
+            h = k[1];
+            return true;
+        }
+    }
+    if (fallback_w == 0 || fallback_h == 0) return false;
+    const double aspect = static_cast<double>(fallback_w) / fallback_h;
+    w = static_cast<unsigned>(std::lround(std::sqrt(px * aspect)));
+    if (w == 0) return false;
+    h = static_cast<unsigned>(px / w);
+    return h != 0;
+}
+
+// Bilinear I420 downscale. Only ever shrinks (see the cap check in the caller),
+// so every source pixel participates and no detail is invented.
+void scale_i420_bilinear(const unsigned char* src, int sw, int sh,
+                         unsigned char* dst, int dw, int dh) {
+    const auto sample = [](const unsigned char* plane, int pw, int ph,
+                           float sx, float sy) -> float {
+        int x0 = static_cast<int>(sx);
+        int y0 = static_cast<int>(sy);
+        const float fx = sx - x0;
+        const float fy = sy - y0;
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        const int x1 = std::min(x0 + 1, pw - 1);
+        const int y1 = std::min(y0 + 1, ph - 1);
+        const float top = plane[y0 * pw + x0] * (1 - fx) + plane[y0 * pw + x1] * fx;
+        const float bot = plane[y1 * pw + x0] * (1 - fx) + plane[y1 * pw + x1] * fx;
+        return top * (1 - fy) + bot * fy;
+    };
+
+    for (int y = 0; y < dh; ++y) {
+        const float sy = (y + 0.5f) * sh / dh - 0.5f;
+        for (int x = 0; x < dw; ++x) {
+            const float sx = (x + 0.5f) * sw / dw - 0.5f;
+            dst[y * dw + x] = static_cast<unsigned char>(
+                sample(src, sw, sh, sx, sy) + 0.5f);
+        }
+    }
+
+    const int scw = sw / 2, sch = sh / 2, dcw = dw / 2, dch = dh / 2;
+    const unsigned char* su = src + static_cast<std::size_t>(sw) * sh;
+    const unsigned char* sv = su + static_cast<std::size_t>(scw) * sch;
+    unsigned char* du = dst + static_cast<std::size_t>(dw) * dh;
+    unsigned char* dv = du + static_cast<std::size_t>(dcw) * dch;
+    for (int y = 0; y < dch; ++y) {
+        const float sy = (y + 0.5f) * sch / dch - 0.5f;
+        for (int x = 0; x < dcw; ++x) {
+            const float sx = (x + 0.5f) * scw / dcw - 0.5f;
+            du[y * dcw + x] = static_cast<unsigned char>(
+                sample(su, scw, sch, sx, sy) + 0.5f);
+            dv[y * dcw + x] = static_cast<unsigned char>(
+                sample(sv, scw, sch, sx, sy) + 0.5f);
+        }
+    }
+}
+
+}  // namespace
+
 void NullVidDevHost::pushRxFrame(const void* src, std::size_t bytes) {
     rx_frames_.fetch_add(1);
 
@@ -380,7 +459,41 @@ void NullVidDevHost::pushRxFrame(const void* src, std::size_t bytes) {
         std::lock_guard<std::mutex> lock(rx_mutex_);
         cb = rx_cb_;
     }
-    if (cb) cb(src, bytes);
+    if (!cb) return;
+
+    // Apply the receive cap: scale down anything larger than the configured
+    // size, pass anything smaller straight through (never upsample -- turning a
+    // 360p tile into 1080p would only add interpolated pixels and 78 MB/s of
+    // writes).
+    const unsigned cap_w = video_.rx_width;
+    const unsigned cap_h = video_.rx_height;
+    unsigned w = 0, h = 0;
+    if (cap_w == 0 || cap_h == 0 ||
+        !lookup_i420_dims(bytes, cap_w, cap_h, w, h) || (w <= cap_w && h <= cap_h)) {
+        cb(src, bytes);
+        return;
+    }
+
+    const double scale = std::min(static_cast<double>(cap_w) / w,
+                                  static_cast<double>(cap_h) / h);
+    unsigned dw = static_cast<unsigned>(w * scale) & ~1u;
+    unsigned dh = static_cast<unsigned>(h * scale) & ~1u;
+    if (dw < 2 || dh < 2) { cb(src, bytes); return; }
+
+    rx_scaled_.resize(static_cast<std::size_t>(dw) * dh * 3 / 2);
+    scale_i420_bilinear(static_cast<const unsigned char*>(src), static_cast<int>(w),
+                        static_cast<int>(h), rx_scaled_.data(),
+                        static_cast<int>(dw), static_cast<int>(dh));
+
+    if (rx_clamp_src_w_ != w || rx_clamp_src_h_ != h) {
+        rx_clamp_src_w_ = w;
+        rx_clamp_src_h_ = h;
+        PJ_LOG(3, (THIS_FILE,
+                   "video RX %ux%u exceeds the %ux%u cap, scaling to %ux%u",
+                   w, h, cap_w, cap_h, dw, dh));
+    }
+
+    cb(rx_scaled_.data(), rx_scaled_.size());
 }
 
 pj_status_t NullVidDevHost::registerFactory(pj_pool_factory* pf) {

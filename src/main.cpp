@@ -45,12 +45,14 @@ void printUsage() {
         "  --height <n>        video height (default 720)\n"
         "  --fps <n>           video frame rate (default 25)\n"
         "  --log-level <n>     pjsua log level 0..6 (default 4)\n"
-        "  --audio-codec <ids> preferred audio codecs, comma separated\n"
-        "                      (default G722; others disabled unless --codec-fallback)\n"
+        "  --audio-codec <ids> audio codecs in preference order, comma separated\n"
+        "                      (default g7221,g722,opus; lower ones are fallbacks)\n"
         "  --video-codec <ids> preferred video codecs (default H264)\n"
-        "  --codec-fallback    keep other codecs enabled at low priority instead of\n"
-        "                      disabling them, so a peer without the preferred codec\n"
-        "                      can still connect\n"
+        "  --tx-resolution <r> size we send: 720p | 1080p | 640p (default 720p)\n"
+        "  --rx-resolution <r> upper bound on what we receive: 720p | 1080p | 640p\n"
+        "                      (default 720p; smaller sources are not upscaled)\n"
+        "  --codec-fallback    keep non-preferred codecs enabled at low priority\n"
+        "                      (on by default; --no-codec-fallback to disable)\n"
         "  --listen            stay up and answer inbound calls, do not dial\n"
         "  --help\n";
 }
@@ -71,6 +73,10 @@ int main(int argc, char* argv[]) {
 
     std::string pcm_in, pcm_out, yuv_in, yuv_out;
     bool listen_only = false;
+    // Track explicit numeric sizes so --tx-resolution does not silently
+    // override an exact --width/--height request.
+    bool width_given = false;
+    bool height_given = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -110,8 +116,10 @@ int main(int argc, char* argv[]) {
             nextUint(&cfg.audio.clock_rate);
         } else if (arg == "--width") {
             nextUint(&cfg.video.width);
+            width_given = true;
         } else if (arg == "--height") {
             nextUint(&cfg.video.height);
+            height_given = true;
         } else if (arg == "--fps") {
             nextUint(&cfg.video.fps_num);
         } else if (arg == "--log-level") {
@@ -120,6 +128,13 @@ int main(int argc, char* argv[]) {
             next(&cfg.audio.preferred_codecs);
         } else if (arg == "--video-codec") {
             next(&cfg.video.preferred_codecs);
+        } else if (arg == "--tx-resolution") {
+            next(&cfg.video.tx_resolution);
+        } else if (arg == "--rx-resolution") {
+            next(&cfg.video.rx_resolution);
+        } else if (arg == "--no-codec-fallback") {
+            cfg.audio.fallback_allowed = false;
+            cfg.video.fallback_allowed = false;
         } else if (arg == "--codec-fallback") {
             cfg.audio.fallback_allowed = true;
             cfg.video.fallback_allowed = true;
@@ -134,6 +149,31 @@ int main(int argc, char* argv[]) {
 
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
+
+    // Resolve the named resolutions into concrete sizes. --width/--height, when
+    // given, win over --tx-resolution so exact (non-standard) sizes stay
+    // expressible.
+    {
+        unsigned rw = 0, rh = 0;
+        if (width_given || height_given) {
+            std::cout << "note: --width/--height override --tx-resolution\n";
+        } else if (!unisip::resolution_from_name(cfg.video.tx_resolution, rw, rh)) {
+            std::cerr << "unknown --tx-resolution '" << cfg.video.tx_resolution
+                      << "' (use 720p, 1080p or 640p)\n";
+            return 2;
+        } else {
+            cfg.video.width = rw;
+            cfg.video.height = rh;
+        }
+
+        if (!unisip::resolution_from_name(cfg.video.rx_resolution, rw, rh)) {
+            std::cerr << "unknown --rx-resolution '" << cfg.video.rx_resolution
+                      << "' (use 720p, 1080p or 640p)\n";
+            return 2;
+        }
+        cfg.video.rx_width = rw;
+        cfg.video.rx_height = rh;
+    }
 
     unisip::SipClient client(cfg);
 
