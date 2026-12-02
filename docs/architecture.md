@@ -712,3 +712,63 @@ pjmedia_vid_codec_mgr_set_codec_priority(mgr, &id, prio);
 **另一个发现**：即使不传 `--yuv-in`，视频 RTP 依然在发 —— 我们的采集设备在
 队列空时返回**黑帧**，编码器照常以 25fps 编码并发送（2266 包只有 26 KB，
 黑帧压缩率极高）。这是有意的设计，避免视频流停发导致对端判定超时。
+
+### 10.17 接收分辨率不跟随解码器（1080p 只部分满足）
+
+需求「发送保持 720p、接收可以到 1080p」。发送侧没问题（采集设备就是 720p），
+接收侧存在结构性问题。
+
+pjsua 创建视频窗口时，传给渲染端口的格式是**解码端口当时的快照**：
+
+```c
+/* pjsua_vid.c:1220 */
+status = create_vid_win(PJSUA_WND_TYPE_STREAM,
+                        &media_port->info.fmt,   /* ← 快照，不是后续跟踪 */
+                        call_med->strm.v.rdr_dev, ...);
+```
+
+而 pjproject 2.15.1 的 `pjsua_vid.c` 里**没有任何 `PJMEDIA_EVENT_FMT_CHANGED`
+处理**（grep 无匹配）。后果是：解码器后来学到更大的分辨率，渲染端口也不会
+重新协商，vid_conf 一直按旧尺寸转换。
+
+实测两个反向案例：
+
+| 场景 | 源分辨率 | 我们收到 | 结论 |
+|---|---|---|---|
+| 本地直连 | 1920×1080 | **720×480**（518,400 B） | 被钉在占位格式 |
+| 真实会议 | 会议自适应 | 640×360（345,600 B） | 跟随成功 |
+
+差别在于「窗口创建时机」：如果解码器在窗口创建前已经学到真实尺寸，就能拿到
+原生分辨率；如果窗口先创建（拿到 720×480 这种编码器默认值），就永远停在
+那里。所以**能否拿到 1080p 取决于竞态**，不可依赖。
+
+诊断用的日志（排查这类问题必需，否则只有「收到多少字节」无从判断分辨率）：
+
+```
+video RX port opened at 576x384 I420, 15/1 fps          ← 创建时的占位格式
+video RX first frame: 345600 bytes (port declared 345600)  ← 第一帧真实尺寸
+video RX resolution changed: ...                        ← 中途变化时
+```
+
+修法需要给 pjproject 打补丁：订阅 `PJMEDIA_EVENT_FMT_CHANGED`，在回调里对渲染
+端口调 `pjmedia_vid_port_change_format()` 并 `pjmedia_vid_conf_update_port()`。
+这意味着要改 `third_party/pjproject` 源码，并让 `tools/build_pjproject.sh`
+可重复地应用补丁（现在是每次重新 `git clone`，手改会被冲掉）。
+
+### 10.18 启动失败路径的 pjlib 断言
+
+端口被占用时启动失败，进程退出时又炸了一次：
+
+```
+bind() error: Address already in use [status=120098]
+startup failed: pjsua_transport_create(...) error: Address already in use
+unisip: ../src/pj/timer.c:726: schedule_w_grp_lock_dbg:
+  Assertion `entry->cb != ((void *)0)' failed.
+```
+
+原因是 `libCreate()`/`libInit()` 部分成功后走了失败分支，析构时又调用了一次
+`libDestroy()`。错误路径必须保证 `libDestroy()` 只调用一次。
+
+> 相关运维细节：`pkill -x unisip` 发 SIGTERM 会走优雅停机（挂断 + 轮询等待），
+> 期间 UDP 端口仍被占用，紧接着重启会 bind 失败。重启前要么等它退干净，要么
+> 用 `pkill -9`。

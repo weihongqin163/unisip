@@ -47,6 +47,11 @@ struct NullStream {
     // Exact number of bytes the video conference bridge expects per frame.
     // Any other size makes vid_conf drop the frame (architecture.md §4.2).
     pj_size_t frame_size;
+
+    // One-shot flag: the first delivered frame is always logged, because the
+    // port opens with a placeholder geometry that may happen to match the
+    // decoded size, in which case the "changed" log below never fires.
+    pj_bool_t logged_first;
 };
 
 pj_size_t i420_size(const pjmedia_format* fmt) {
@@ -201,8 +206,43 @@ pj_status_t stream_put_frame(pjmedia_vid_dev_stream* strm,
     if (frame->size == 0) return PJ_SUCCESS;
 
     // The decoder may learn a new size mid-call; follow it so the stream keeps
-    // flowing instead of stalling.
-    if (frame->size != st->frame_size) st->frame_size = frame->size;
+    // flowing instead of stalling. pjsua builds the render port from the
+    // decoder port's *actual* format (pjsua_vid.c:1220 passes
+    // media_port->info.fmt), so whatever the far end sends arrives here at its
+    // native resolution -- 1080p included -- regardless of what this device
+    // declared at creation time.
+    if (!st->logged_first) {
+        st->logged_first = PJ_TRUE;
+        PJ_LOG(3, (THIS_FILE,
+                   "video RX first frame: %u bytes (port declared %u)",
+                   static_cast<unsigned>(frame->size),
+                   static_cast<unsigned>(st->frame_size)));
+    }
+
+    if (frame->size != st->frame_size) {
+        // I420 needs w*h*3/2 bytes; recover the geometry for the log so the
+        // negotiated resolution is visible without writing the raw stream out
+        // (1080p is ~3 MB per frame, 78 MB/s at 25 fps).
+        const unsigned long long px =
+            static_cast<unsigned long long>(frame->size) * 2ULL / 3ULL;
+        static const unsigned common[][2] = {
+            {1920, 1080}, {1280, 720}, {960, 540}, {854, 480},
+            {640, 480},   {640, 360},  {352, 288}, {320, 240},
+        };
+        unsigned w = 0, h = 0;
+        for (const auto& c : common) {
+            if (px == static_cast<unsigned long long>(c[0]) * c[1]) {
+                w = c[0];
+                h = c[1];
+                break;
+            }
+        }
+        PJ_LOG(3, (THIS_FILE,
+                   "video RX resolution changed: %u bytes (~%ux%u I420, %u fps nominal)",
+                   static_cast<unsigned>(frame->size), w, h,
+                   static_cast<unsigned>(st->param.fmt.det.vid.fps.num)));
+        st->frame_size = frame->size;
+    }
 
     st->host->pushRxFrame(frame->buf, frame->size);
     return PJ_SUCCESS;
@@ -229,6 +269,21 @@ pj_status_t factory_create_stream(pjmedia_vid_dev_factory* f,
     if (!pool) return PJ_ENOMEM;
 
     NullStream* st = PJ_POOL_ZALLOC_T(pool, NullStream);
+
+    // Log the geometry the port was actually created with. For the render side
+    // this is the decoder's native format (pjsua_vid.c:1220), i.e. the far end's
+    // resolution -- not the size this device advertised in get_info().
+    if (param->dir & PJMEDIA_DIR_RENDER) {
+        PJ_LOG(3, (THIS_FILE,
+                   "video RX port opened at %ux%u I420, %u/%u fps",
+                   param->fmt.det.vid.size.w, param->fmt.det.vid.size.h,
+                   param->fmt.det.vid.fps.num, param->fmt.det.vid.fps.denum));
+    } else if (param->dir & PJMEDIA_DIR_CAPTURE) {
+        PJ_LOG(3, (THIS_FILE,
+                   "video TX port opened at %ux%u I420, %u/%u fps",
+                   param->fmt.det.vid.size.w, param->fmt.det.vid.size.h,
+                   param->fmt.det.vid.fps.num, param->fmt.det.vid.fps.denum));
+    }
     st->pool = pool;
     st->host = nf->host;
     st->param = *param;

@@ -268,8 +268,14 @@ int main(int argc, char* argv[]) {
                          : "timeout waiting for media\n");
     }
 
+    // Heartbeat: RTCP counters every few seconds. A gateway otherwise gives no
+    // way to tell "the far end is quiet" from "we are not sending anything" --
+    // txStat.pkt climbing is the only live proof that RTP is leaving.
+    int tick = 0;
     while (!g_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (++tick % 25 != 0) continue;  // ~5 s
+        client.logStreamStats();
     }
 
     // Report what actually flowed. Without this the only evidence a run did
