@@ -38,6 +38,8 @@ third_party/pjproject/
 # downloads/README.md can be re-checked against the files they came from.
 !downloads/*.wav
 !downloads/*.mp4
+!downloads/**/*.wav
+!downloads/**/*.mp4
 
 # ---------------------------------------------------------------------------
 # Editors and OS noise
