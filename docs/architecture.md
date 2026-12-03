@@ -1019,6 +1019,63 @@ encoder: 975 kbps avg / 1300 kbps max
 kbps，动态画面才会顶到预算附近。声明超过链路能力则可能引起丢包，用
 `--tx-bitrate` 收敛即可。
 
+
+---
+
+## 音频编解码支持
+
+pjmedia 自带的编码器全部可用，包括 G.711。默认 offer 里就有，只是优先级排在我们
+偏好的三个之后。
+
+| 编码 | 载荷类型 | 采样率 | 状态 |
+|---|---|---|---|
+| PCMU（G.711 µ-law） | 0 | 8 kHz | 内置，随 offer 发出 |
+| PCMA（G.711 A-law） | 8 | 8 kHz | 内置，随 offer 发出 |
+| G.722 | 9 | 16 kHz | 内置，随 offer 发出 |
+| G.722.1 | 98/99 等 | 16/32 kHz | 需 `PJMEDIA_HAS_G7221_CODEC 1`（模板已开） |
+| opus | 96 等 | 48 kHz | 内置 |
+| GSM / iLBC / speex / L16 | 3 / 97 / 96 等 | 8~44.1 kHz | 内置，优先级最低 |
+
+`codecEnum2()` 实际枚举到的顺序（构建机日志原文）：
+
+```
+speex/16000/1, speex/8000/1, speex/32000/1, iLBC/8000/1, GSM/8000/1,
+PCMU/8000/1, PCMA/8000/1, G722/16000/1, G7221/16000/1, G7221/16000/1,
+G7221/32000/1, G7221/32000/1, G7221/32000/1, opus/48000/2,
+L16/44100/2, L16/44100/1
+```
+
+（G7221 出现多次是 pjmedia 的重复枚举，我们的优先级排序按编码名去重，不受影响。）
+
+### 怎么指定
+
+```bash
+--audio-codec g7221,g722,opus     # 默认：按这个顺序给最高优先级
+--audio-codec pcma,pcmu           # 强制走 G.711
+--no-codec-fallback               # 关掉列表之外的编码，只用指定的
+```
+
+### 实测：强制 G.711 能通
+
+```bash
+./build/unisip --uri 'sip:123456@47.94.100.64' --local-port 5400 \
+  --audio-codec pcma,pcmu --no-codec-fallback
+```
+
+```
+audio preference applied: PCMU/8000/1=254, PCMA/8000/1=255
+Audio updated, stream #0: PCMA (sendrecv)
+网关 answer: m=audio 30368 RTP/AVP 8 120     <- 只剩 PCMA + telephone-event
+rtp audio stream 0: tx=1105 pkt / 172 KB, rx=1100 pkt / 171 KB
+```
+
+22 秒里双向各约 172 KB，折算约 62 kbps，正是 G.711 的码率，说明媒体真的在流，
+不是只协商成功。网关在 PCMU 和 PCMA 之间选了 PCMA。
+
+**采样率**：G.711 是 8 kHz，而会议时钟默认 16 kHz（`--audio-rate 16000`），中间由
+pjmedia 重采样，实测没有报错也没有告警。如果想要端到端不重采样，把
+`--audio-rate 8000` 一起设上。
+
 ---
 
 ## 内容流（双流 / slides）支持分析
