@@ -45,6 +45,8 @@ void printUsage() {
         "  --width <n>         exact video width, overrides --tx-resolution\n"
         "  --height <n>        exact video height, overrides --tx-resolution\n"
         "  --fps <n>           video frame rate (default 25)\n"
+        "  --video-streams <n> video m-lines to offer (default 1; 2 asks the\n"
+        "                      gateway for a separate content/slides stream)\n"
         "  --log-level <n>     pjsua log level 0..6 (default 4)\n"
         "  --audio-codec <ids> audio codecs in preference order, comma separated\n"
         "                      (default g7221,g722,opus; lower ones are fallbacks)\n"
@@ -153,6 +155,8 @@ int main(int argc, char* argv[]) {
             next(&cfg.video.tx_resolution);
         } else if (arg == "--rx-resolution") {
             next(&cfg.video.rx_resolution);
+        } else if (arg == "--video-streams") {
+            nextUint(&cfg.video.video_streams);
         } else if (arg == "--tx-bitrate") {
             nextUint(&cfg.video.bitrate_kbps);
         } else if (arg == "--force-tx-resolution") {

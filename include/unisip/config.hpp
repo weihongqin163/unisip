@@ -88,6 +88,10 @@ struct VideoConfig {
     unsigned rx_height = 720;
 
     unsigned fps_num = 25;
+    // Number of video m-lines to offer. 1 is all a plain meeting needs; a
+    // second one is how content/slides is signalled when the gateway does not
+    // use BFCP.
+    unsigned video_streams = 1;
     // Declared video bitrate in kbps. 0 means "derive from the resolution".
     // This is what goes into b=TIAS in our offer, and pjmedia's H.264 default
     // is 256 kbps, which is far too low for 720p -- it is the reason the

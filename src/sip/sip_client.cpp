@@ -685,7 +685,7 @@ void SipClient::dial() {
 
     pj::CallOpParam prm(true);  // use default call settings
     prm.opt.audioCount = 1;
-    prm.opt.videoCount = 1;
+    prm.opt.videoCount = cfg_.video.video_streams;
 
     std::lock_guard<std::mutex> lock(call_mutex_);
     call_.reset(new CallSession(*this, cfg_, audio_port_));
@@ -732,7 +732,7 @@ void SipClient::onIncomingCall(pj::OnIncomingCallParam& iprm) {
         pj::CallOpParam prm;
         prm.statusCode = PJSIP_SC_OK;
         prm.opt.audioCount = 1;
-        prm.opt.videoCount = 1;
+        prm.opt.videoCount = cfg_.video.video_streams;
         call_->answer(prm);
     } catch (pj::Error& e) {
         logInfo(std::string("answering the incoming call failed: ") +

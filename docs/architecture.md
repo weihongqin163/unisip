@@ -1021,6 +1021,86 @@ kbps，动态画面才会顶到预算附近。声明超过链路能力则可能�
 
 ---
 
+## 内容流（双流 / slides）支持分析
+
+**结论：目前不支持。** 不是没打开开关，是整条链路上缺少必要的协议实现。
+
+### 静态分析：pjproject 2.15.1 里没有 BFCP
+
+内容共享在 SIP 会议里几乎都是 BFCP（RFC 4582 楼层控制 + RFC 4583 SDP），外加
+RFC 4796 的 `a=content:slides` 标记第二条视频流。在整棵 pjproject 源码里：
+
+```bash
+grep -rn 'BFCP' --include='*.[ch]' .        # 0 处
+grep -rn 'a=content\|content:slides' .      # 0 处
+```
+
+也就是说既没有楼层控制的状态机，也没有生成/解析 BFCP m-line 的代码。`pjmedia` 的
+媒体类型枚举里有 `PJMEDIA_TYPE_APPLICATION`，但 pjsua 只在 dump 时打印它
+（`pjsua_dump.c:259`），不会为它建立传输。
+
+我们能做的只有"多条视频流"这一层：pjsua 的 `pjsua_call_setting.vid_cnt` 支持
+多个视频 m-line（`pjsua_media.c` 里有完整的 `vid_cnt` 循环），所以理论上可以让
+offer 里出现第二条 `m=video`。
+
+### 实测：网关不接受第二条视频流
+
+为此加了 `--video-streams <n>`（默认 1），用它向真实网关发一个带两条视频流的
+offer：
+
+```
+我们的 offer:
+  m=audio 4000 RTP/AVP 96 97 98 ...
+  m=video 4002 RTP/AVP 100 96 107 104
+  m=video 4004 RTP/AVP 100 96 107 104      <- 第二条
+
+网关的 answer:
+  m=audio 30358 RTP/AVP 98 120
+  m=video 30118 RTP/AVP 100                <- 只剩一条
+```
+
+pjmedia 的协商结果直接印证：
+
+```
+Video updated, stream #1: H264 (sendrecv)
+Video updated, stream #2:  (inactive)
+```
+
+第二条被整个丢掉（不是置 0 端口，是从 answer 里消失）。所以这个网关的内容流
+不走"第二条视频 m-line"这条路，只能走 BFCP。
+
+顺带在 answer 里看到两个非标准扩展，值得留意：
+
+```
+a=rtcp-fb:100 hxm-cc        <- 厂商自定义拥塞控制
+a=res-neg                   <- 分辨率协商（大概替代 imageattr）
+```
+
+### 要支持内容流，缺什么
+
+| 缺的东西 | 工作量 |
+|---|---|
+| BFCP 客户端（TCP 上的楼层请求/释放/状态机） | 大，pjproject 无参考实现 |
+| SDP 里的 `m=application 9 TCP/BFCP` + `a=floorctrl/confid/userid/floorid` | 中，需绕开 pjmedia 的 SDP 生成 |
+| 第二条 `m=video` + `a=content:slides` 标记 | 中，pjmedia 不建模该属性 |
+| 把第二条视频流接到收流/发流通道 | 中，我们的 `null_vid_dev` 目前只处理一条 |
+| 网关是否真的对第三方 SIP 端点开放 BFCP 内容 | **未知，需向厂商确认** |
+
+最后一条是前提。在没确认之前投入做 BFCP 风险很大——很可能做完发现网关只对自家
+客户端开放内容通道。
+
+### 建议的下一步（成本最低的先做）
+
+**观察真实的内容共享**。我们的日志在 `--log-level 5` 下会打印完整 SDP，所以只要
+在有人共享内容的时候入会待着，看网关会不会发 re-INVITE / UPDATE，以及里面出现的是
+`m=application ... BFCP` 还是第二条 `m=video`。这一步不需要写任何代码，却能把
+"网关到底怎么表达内容流"这个前提确定下来。
+
+拿到那个 SDP 之后再决定要不要做 BFCP，以及做到什么程度。
+
+
+---
+
 ## 从零构建验证（可复现性）
 
 要求是：换一台机器、重新 clone、重新编译，当前所有改动都能恢复。2026-12-02 在
